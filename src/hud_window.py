@@ -1,4 +1,4 @@
-"""融合顶栏算力悬浮胶囊（TopBarHud）与全组明细面板（DetailPopup）"""
+"""融合顶栏算力微雕双层胶囊（236x28 QPainter 自绘）与全组明细面板（DetailPopup）"""
 from __future__ import annotations
 
 import logging
@@ -11,7 +11,7 @@ from PySide6.QtCore import (
     QEasingCurve,
     QPoint,
     QRect,
-    QSize,
+    QRectF,
     Qt,
     QVariantAnimation,
     Signal,
@@ -19,8 +19,8 @@ from PySide6.QtCore import (
 from PySide6.QtGui import (
     QAction,
     QColor,
-    QCursor,
     QFont,
+    QFontMetrics,
     QGuiApplication,
     QLinearGradient,
     QPainter,
@@ -28,7 +28,6 @@ from PySide6.QtGui import (
     QPen,
 )
 from PySide6.QtWidgets import (
-    QApplication,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -40,11 +39,16 @@ from PySide6.QtWidgets import (
 
 from .autostart import set_autostart
 from .config import HudConfig
-from .quota_service import QuotaBucket, QuotaGroup, QuotaSnapshot
+from .quota_service import QuotaBucket, QuotaSnapshot
 from .theme import ThemePalette, gauge_colors, resolve_palette
 from .window_dock import TargetWindowInfo, find_antigravity_window
 
 logger = logging.getLogger(__name__)
+
+HUD_WIDTH = 236
+HUD_HEIGHT = 28
+GAUGE_LEFT = 12
+GAUGE_WIDTH = 212  # x = 12..224
 
 
 def _ui_font_family() -> str:
@@ -55,13 +59,42 @@ def _ui_font_family() -> str:
     return "Sans Serif"
 
 
+def compute_dock_geometry(
+    win_left: int,
+    win_top: int,
+    win_width: int,
+    hud_w: int = HUD_WIDTH,
+    dock_offset_x: int = 0,
+    platform_name: Optional[str] = None,
+) -> tuple[int, int]:
+    """根据宿主窗口逻辑几何坐标，计算零遮挡顶栏安全停靠位置 (x, y)"""
+    plat = platform_name or sys.platform
+    if plat == "darwin":
+        left_pad, right_pad = (110, 260)
+    else:
+        left_pad, right_pad = (220, 360)
+
+    safe_left = win_left + left_pad
+    safe_right = win_left + win_width - right_pad
+
+    if safe_right - safe_left >= hud_w:
+        ideal_x = safe_left + (safe_right - safe_left - hud_w) // 2 + dock_offset_x
+        target_x = max(safe_left, min(ideal_x, safe_right - hud_w))
+        target_y = win_top + 5
+    else:
+        # 极窄窗口退到标题栏正下方安全居中
+        target_x = win_left + max(8, (win_width - hud_w) // 2)
+        target_y = win_top + 38
+    return target_x, target_y
+
+
 class FuelGaugeBar(QWidget):
-    """血条式递减进度条：剩余越多越长越绿，用得越多肉眼往左缩短露出暗槽"""
+    """血条式递减进度条（用于展开面板）：剩余越多越长越绿，用得越多肉眼往左缩短"""
 
     def __init__(
         self,
-        bar_width: int = 68,
-        bar_height: int = 8,
+        bar_width: int = 318,
+        bar_height: int = 10,
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
@@ -106,7 +139,7 @@ class FuelGaugeBar(QWidget):
 
         pal = self._palette
         track_color = QColor(255, 255, 255, 32) if (pal is None or pal.is_dark) else QColor(15, 23, 42, 24)
-        tick_color = QColor(255, 255, 255, 45) if (pal is None or pal.is_dark) else QColor(15, 23, 42, 40)
+        tick_color = QColor(255, 255, 255, 48) if (pal is None or pal.is_dark) else QColor(15, 23, 42, 42)
 
         h = max(4, self.height() - 4)
         y = (self.height() - h) // 2
@@ -118,7 +151,6 @@ class FuelGaugeBar(QWidget):
         track_path.addRoundedRect(track_rect, radius, radius)
         painter.fillPath(track_path, track_color)
 
-        # 仅在剩余大于 0 时绘制填充血条（从左向右占 remaining_pct%）
         pct = max(0.0, min(100.0, self._display_pct))
         fill_w = (w * pct) / 100.0
         if fill_w > 0.5:
@@ -131,7 +163,6 @@ class FuelGaugeBar(QWidget):
             painter.fillRect(0, y, int(round(fill_w)), h, grad)
             painter.restore()
 
-        # 25% / 50% / 75% 细微刻度线（便于肉眼判断消耗）
         painter.setPen(QPen(tick_color, 1))
         for ratio in (0.25, 0.5, 0.75):
             tx = int(round(w * ratio))
@@ -260,7 +291,6 @@ class DetailPopup(QWidget):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(10)
 
-        # Header
         header = QHBoxLayout()
         header.setSpacing(6)
         self.header_title = QLabel("Antigravity 实时算力详情")
@@ -284,13 +314,11 @@ class DetailPopup(QWidget):
         header.addWidget(self.close_btn)
         layout.addLayout(header)
 
-        # Dynamic groups container
         self.groups_layout = QVBoxLayout()
         self.groups_layout.setContentsMargins(0, 0, 0, 0)
         self.groups_layout.setSpacing(10)
         layout.addLayout(self.groups_layout)
 
-        # Footer quick controls
         ctrl_row1 = QHBoxLayout()
         ctrl_row1.setSpacing(6)
         self.dock_btn = QPushButton("🧲 吸附顶栏")
@@ -367,9 +395,9 @@ class DetailPopup(QWidget):
         self.scope_btn.setStyleSheet(_btn_style(config.only_with_antigravity))
         self.refresh_btn.setStyleSheet(_btn_style(False))
 
-        theme_names = {"auto": "自动", "dark": "深色", "light": "浅色"}
-        self.theme_btn.setText(f"🌗 主题: {theme_names.get(config.theme, '自动')}")
-        self.theme_btn.setStyleSheet(_btn_style(False))
+        theme_names = {"auto": "自动(随软件)", "dark": "深色", "light": "浅色"}
+        self.theme_btn.setText(f"🌗 {theme_names.get(config.theme, '自动')}")
+        self.theme_btn.setStyleSheet(_btn_style(config.theme == "auto"))
         self.interval_btn.setText(f"⏱ {config.refresh_seconds}秒")
         self.interval_btn.setStyleSheet(_btn_style(False))
         self.autostart_btn.setText("🚀 自启: 开" if config.autostart else "🚀 自启: 关")
@@ -383,7 +411,7 @@ class DetailPopup(QWidget):
         elif not snapshot.ok:
             lbl = QLabel(f"读取异常：{snapshot.error}")
             lbl.setWordWrap(True)
-            lbl.setStyleSheet(f"color: #EF4444; font-size: 12px; padding: 8px; background: transparent;")
+            lbl.setStyleSheet("color: #EF4444; font-size: 12px; padding: 8px; background: transparent;")
             self.groups_layout.addWidget(lbl)
         else:
             for g in snapshot.groups:
@@ -417,8 +445,16 @@ class DetailPopup(QWidget):
         self.adjustSize()
 
 
+def _parse_rgba(rgba_str: str) -> QColor:
+    s = rgba_str.strip()
+    if s.startswith("rgba(") and s.endswith(")"):
+        parts = [int(p.strip()) for p in s[5:-1].split(",")]
+        return QColor(parts[0], parts[1], parts[2], parts[3])
+    return QColor(s)
+
+
 class TopBarHud(QWidget):
-    """主顶栏融合式悬浮胶囊：默认自动吸附在 Antigravity 顶栏空白区，零遮挡常驻"""
+    """236x28 纯矢量自绘 Xcode/灵动岛风格双层微雕胶囊"""
 
     request_refresh = Signal()
     request_quit = Signal()
@@ -426,16 +462,33 @@ class TopBarHud(QWidget):
     def __init__(self, config: HudConfig) -> None:
         super().__init__()
         self.config = config
-        self.palette = resolve_palette(config.theme)
+        self._sampled_hex: Optional[str] = None
+        self.palette = resolve_palette(config.theme, self._sampled_hex)
         self.snapshot: Optional[QuotaSnapshot] = None
         self.refreshing = False
         self._own_pid = os.getpid()
 
+        self._hovered = False
         self._dragging = False
         self._press_global = QPoint()
         self._drag_offset = QPoint()
         self._moved_during_drag = False
         self._last_dock_log = ""
+        self._last_theme_log = ""
+
+        # 动画显示的 5H 与 周 剩余百分比
+        self._disp_5h = 100.0
+        self._disp_wk = 100.0
+
+        self._anim_5h = QVariantAnimation(self)
+        self._anim_5h.setDuration(300)
+        self._anim_5h.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim_5h.valueChanged.connect(self._on_anim_5h)
+
+        self._anim_wk = QVariantAnimation(self)
+        self._anim_wk.setDuration(300)
+        self._anim_wk.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._anim_wk.valueChanged.connect(self._on_anim_wk)
 
         self.setWindowTitle("Antigravity Quota HUD")
         self.setWindowFlags(
@@ -444,76 +497,11 @@ class TopBarHud(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFont(QFont(_ui_font_family(), 9))
-        self.setWindowOpacity(max(0.6, min(1.0, config.opacity)))
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(HUD_WIDTH, HUD_HEIGHT)
+        self.setWindowOpacity(max(0.65, min(1.0, config.opacity)))
 
-        outer = QHBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        outer.setSpacing(0)
-
-        self.pill = QFrame(self)
-        self.pill.setObjectName("hudPill")
-        self.pill.setFixedHeight(32)
-        outer.addWidget(self.pill)
-
-        row = QHBoxLayout(self.pill)
-        row.setContentsMargins(10, 3, 8, 3)
-        row.setSpacing(6)
-
-        # 状态点
-        self.status_dot = QLabel("●")
-        self.status_dot.setFixedWidth(10)
-        row.addWidget(self.status_dot)
-
-        # 5H 区块
-        self.lbl_5h_tag = QLabel("5H")
-        self.bar_5h = FuelGaugeBar(bar_width=52, bar_height=7, parent=self.pill)
-        self.lbl_5h_val = QLabel("加载中...")
-        row.addWidget(self.lbl_5h_tag)
-        row.addWidget(self.bar_5h)
-        row.addWidget(self.lbl_5h_val)
-
-        # 分隔符
-        self.sep1 = QLabel("|")
-        row.addWidget(self.sep1)
-
-        # 周限额区块
-        self.lbl_wk_tag = QLabel("周")
-        self.bar_wk = FuelGaugeBar(bar_width=36, bar_height=7, parent=self.pill)
-        self.lbl_wk_val = QLabel("--")
-        row.addWidget(self.lbl_wk_tag)
-        row.addWidget(self.bar_wk)
-        row.addWidget(self.lbl_wk_val)
-
-        # 本次会话消耗徽章（有消耗时自动出现）
-        self.lbl_delta = QLabel("")
-        self.lbl_delta.hide()
-        row.addWidget(self.lbl_delta)
-
-        # 快捷按钮
-        self.btn_refresh = QPushButton("↻")
-        self.btn_refresh.setToolTip("立即刷新算力数据（零消耗）")
-        self.btn_refresh.setFixedSize(22, 22)
-        self.btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_refresh.clicked.connect(self.request_refresh.emit)
-
-        self.btn_detail = QPushButton("▾")
-        self.btn_detail.setToolTip("展开/收起全模型分组详情")
-        self.btn_detail.setFixedSize(22, 22)
-        self.btn_detail.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_detail.clicked.connect(self.toggle_detail)
-
-        self.btn_snap = QPushButton("🧲")
-        self.btn_snap.setToolTip("吸回 Antigravity 顶栏空白处")
-        self.btn_snap.setFixedSize(22, 22)
-        self.btn_snap.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_snap.clicked.connect(self.snap_to_dock)
-
-        row.addWidget(self.btn_refresh)
-        row.addWidget(self.btn_detail)
-        row.addWidget(self.btn_snap)
-
-        # 详情弹窗
         self.detail = DetailPopup()
         self.detail.refresh_clicked.connect(self.request_refresh.emit)
         self.detail.toggle_dock_clicked.connect(self.toggle_dock_mode)
@@ -524,117 +512,207 @@ class TopBarHud(QWidget):
         self.detail.toggle_pin_clicked.connect(self.toggle_pin)
         self.detail.close_clicked.connect(self.hide_detail)
 
-        self._apply_palette()
-        self.adjustSize()
+    def _on_anim_5h(self, val: object) -> None:
+        self._disp_5h = float(val)
+        self.update()
 
-    def _apply_palette(self) -> None:
-        self.palette = resolve_palette(self.config.theme)
-        p = self.palette
-        self.pill.setStyleSheet(
-            f"#hudPill {{ background: {p.pill_bg}; border: 1px solid {p.pill_border}; border-radius: 16px; }}"
-            f"#hudPill:hover {{ background: {p.pill_hover_bg}; }}"
-        )
-        self.lbl_5h_tag.setStyleSheet(f"color: {p.text_secondary}; font-size: 11px; font-weight: 700; background: transparent;")
-        self.lbl_wk_tag.setStyleSheet(f"color: {p.text_secondary}; font-size: 11px; font-weight: 700; background: transparent;")
-        self.sep1.setStyleSheet(f"color: {p.divider}; font-size: 11px; background: transparent;")
+    def _on_anim_wk(self, val: object) -> None:
+        self._disp_wk = float(val)
+        self.update()
 
-        btn_css = (
-            f"QPushButton {{ background: {p.btn_bg}; color: {p.text_secondary}; border: none; border-radius: 11px; font-size: 12px; }}"
-            f"QPushButton:hover {{ background: {p.btn_hover}; color: {p.text_primary}; }}"
-        )
-        self.btn_refresh.setStyleSheet(btn_css)
-        self.btn_detail.setStyleSheet(btn_css)
-        self.btn_snap.setStyleSheet(btn_css)
-        self.btn_snap.setVisible(self.config.dock_mode != "dock")
+    def _animate_gauges(self, pct_5h: float, pct_wk: float) -> None:
+        t5 = max(0.0, min(100.0, pct_5h))
+        tw = max(0.0, min(100.0, pct_wk))
+        if abs(self._disp_5h - t5) < 0.05:
+            self._disp_5h = t5
+        else:
+            self._anim_5h.stop()
+            self._anim_5h.setStartValue(self._disp_5h)
+            self._anim_5h.setEndValue(t5)
+            self._anim_5h.start()
+
+        if abs(self._disp_wk - tw) < 0.05:
+            self._disp_wk = tw
+        else:
+            self._anim_wk.stop()
+            self._anim_wk.setStartValue(self._disp_wk)
+            self._anim_wk.setEndValue(tw)
+            self._anim_wk.start()
+
+    def _sync_palette(self) -> bool:
+        new_pal = resolve_palette(self.config.theme, self._sampled_hex)
+        changed = (new_pal.is_dark != self.palette.is_dark) or (new_pal.pill_bg_hex != self.palette.pill_bg_hex)
+        self.palette = new_pal
+        sig = f"theme={new_pal.name}(host={new_pal.host_surface_hex},pill={new_pal.pill_bg_hex})"
+        if sig != self._last_theme_log:
+            self._last_theme_log = sig
+            logger.info("Theme synchronized: %s", sig)
+        return changed
 
     def set_refreshing(self, flag: bool) -> None:
         self.refreshing = flag
-        self.btn_refresh.setText("…" if flag else "↻")
+        self.update()
         if self.detail.isVisible():
             self.detail.render(self.snapshot, self.config, self.palette, refreshing=flag)
 
     def update_snapshot(self, snapshot: QuotaSnapshot) -> None:
         self.snapshot = snapshot
+        if snapshot.ok:
+            primary = snapshot.find_primary_group(self.config.primary_group_keyword)
+            b5 = primary.get_bucket("5h") if primary else None
+            bw = primary.get_bucket("weekly") if primary else None
+            self._animate_gauges(
+                b5.remaining_pct if b5 else 0.0,
+                bw.remaining_pct if bw else 0.0,
+            )
         self.render_now()
 
     def render_now(self) -> None:
-        self._apply_palette()
+        self._sync_palette()
+        self.update()
+        self.update_dock_position()
+        if self.detail.isVisible():
+            self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
+            self._position_detail()
+
+    def paintEvent(self, _event: object) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+
         p = self.palette
+        rect = QRectF(0.5, 0.5, HUD_WIDTH - 1.0, HUD_HEIGHT - 1.0)
+        pill_path = QPainterPath()
+        pill_path.addRoundedRect(rect, 14.0, 14.0)
+
+        bg_color = _parse_rgba(p.pill_hover_bg if self._hovered else p.pill_bg)
+        border_color = _parse_rgba(p.pill_border)
+
+        painter.fillPath(pill_path, bg_color)
+        painter.setPen(QPen(border_color, 1.0))
+        painter.drawPath(pill_path)
+
         now_utc = datetime.now(timezone.utc)
         snap = self.snapshot
 
-        if not snap:
-            self.status_dot.setStyleSheet("color: #9CA3AF; font-size: 10px; background: transparent;")
-            self.lbl_5h_val.setText("同步官方算力中...")
-            self.lbl_5h_val.setStyleSheet(f"color: {p.text_secondary}; font-size: 11px; background: transparent;")
-            self.lbl_wk_val.setText("--")
-            self.lbl_wk_val.setStyleSheet(f"color: {p.text_muted}; font-size: 11px; background: transparent;")
-            self.lbl_delta.hide()
-        elif not snap.ok:
-            self.status_dot.setStyleSheet("color: #EF4444; font-size: 10px; background: transparent;")
-            self.lbl_5h_val.setText("读取失败(点此查看)")
-            self.lbl_5h_val.setStyleSheet("color: #EF4444; font-size: 11px; font-weight: 600; background: transparent;")
-            self.bar_5h.set_theme(p)
-            self.bar_5h.set_remaining(0.0, animate=False)
-            self.bar_wk.set_theme(p)
-            self.bar_wk.set_remaining(0.0, animate=False)
-            self.lbl_wk_val.setText("--")
-            self.lbl_delta.hide()
-        else:
+        # 确定第一层显示文案与颜色
+        dot_color = QColor("#9CA3AF")
+        left_text = "同步官方算力中..."
+        right_text = ""
+        right_color = QColor(p.text_secondary)
+        pct_5h = self._disp_5h
+        pct_wk = self._disp_wk
+
+        if snap and not snap.ok:
+            dot_color = QColor("#EF4444")
+            left_text = "读取失败 · 点此查看"
+            right_text = "↻"
+            pct_5h = 0.0
+            pct_wk = 0.0
+        elif snap and snap.ok:
             primary = snap.find_primary_group(self.config.primary_group_keyword)
             b5 = primary.get_bucket("5h") if primary else None
             bw = primary.get_bucket("weekly") if primary else None
 
             if b5:
                 _, _, accent5 = gauge_colors(b5.remaining_pct)
-                self.status_dot.setStyleSheet(f"color: {accent5}; font-size: 10px; background: transparent;")
-                self.bar_5h.set_theme(p)
-                self.bar_5h.set_remaining(b5.remaining_pct)
+                dot_color = QColor(accent5)
                 cd5 = b5.format_countdown_short(now_utc)
-                self.lbl_5h_val.setText(
-                    f"剩{b5.remaining_pct:.1f}% (用{b5.used_pct:.1f}%) · {cd5}"
-                )
-                self.lbl_5h_val.setStyleSheet(f"color: {p.text_primary}; font-size: 11px; font-weight: 600; background: transparent;")
-
-                d_txt, kind = _format_delta_badge(b5.delta_session)
-                if d_txt:
-                    d_col = p.delta_down if kind == "down" else p.delta_up
-                    self.lbl_delta.setText(d_txt)
-                    self.lbl_delta.setStyleSheet(
-                        f"color: {d_col}; font-size: 10px; font-weight: 700; padding: 1px 5px; "
-                        f"border-radius: 7px; background: {p.btn_bg};"
-                    )
-                    self.lbl_delta.show()
-                else:
-                    self.lbl_delta.hide()
+                left_text = f"5H 剩{b5.remaining_pct:.1f}%·用{b5.used_pct:.1f}%·{cd5}"
+                d_txt, d_kind = _format_delta_badge(b5.delta_session)
+                if d_txt and bw:
+                    right_text = f"{d_txt} 周{bw.remaining_pct:.0f}%"
+                    right_color = QColor(p.delta_down if d_kind == "down" else p.delta_up)
+                elif bw:
+                    right_text = f"周{bw.remaining_pct:.1f}%"
+                elif d_txt:
+                    right_text = d_txt
+                    right_color = QColor(p.delta_down if d_kind == "down" else p.delta_up)
             else:
-                self.lbl_5h_val.setText("--")
-                self.lbl_delta.hide()
+                left_text = "暂无 5H 数据"
 
-            if bw:
-                self.bar_wk.set_theme(p)
-                self.bar_wk.set_remaining(bw.remaining_pct)
-                cdw = bw.format_countdown_short(now_utc)
-                self.lbl_wk_val.setText(f"剩{bw.remaining_pct:.1f}% · {cdw}")
-                self.lbl_wk_val.setStyleSheet(f"color: {p.text_secondary}; font-size: 11px; font-weight: 600; background: transparent;")
-            else:
-                self.lbl_wk_val.setText("--")
+        if self.refreshing and snap:
+            right_text = "同步…"
 
-        self.btn_detail.setText("▴" if self.detail.isVisible() else "▾")
-        self.pill.adjustSize()
-        self.adjustSize()
-        self.update_dock_position()
+        # 第一层：左点 + 主信息 + 右副信息（y = 1..15）
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(dot_color)
+        painter.drawEllipse(QRectF(12.0, 6.0, 5.5, 5.5))
 
-        if self.detail.isVisible():
-            self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
-            self._position_detail()
+        font = QFont(_ui_font_family(), 8)
+        font.setStyleHint(QFont.StyleHint.SansSerif)
+        font.setWeight(QFont.Weight.DemiBold)
+        font.setHintingPreference(QFont.HintingPreference.PreferFullHinting)
+        painter.setFont(font)
+
+        fm = QFontMetrics(font)
+        right_w = fm.horizontalAdvance(right_text) + 2 if right_text else 0
+
+        if right_text:
+            painter.setPen(right_color)
+            painter.drawText(
+                QRectF(HUD_WIDTH - 11 - right_w, 1.0, right_w, 15.0),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                right_text,
+            )
+
+        left_avail_w = HUD_WIDTH - 21 - 11 - (right_w + 4 if right_text else 0)
+        elided_left = fm.elidedText(left_text, Qt.TextElideMode.ElideRight, max(40, left_avail_w))
+        painter.setPen(QColor(p.text_primary))
+        painter.drawText(
+            QRectF(21.0, 1.0, left_avail_w, 15.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            elided_left,
+        )
+
+        # 第二层：212px 双轨递减算力血条（x = 12..224）
+        track_col = _parse_rgba(p.track_bg)
+        tick_col = _parse_rgba(p.track_tick)
+
+        # 主血条：5H 窗口 (y=18, h=4)
+        main_rect = QRectF(GAUGE_LEFT, 18.0, GAUGE_WIDTH, 4.0)
+        main_path = QPainterPath()
+        main_path.addRoundedRect(main_rect, 2.0, 2.0)
+        painter.fillPath(main_path, track_col)
+
+        fill_5h = (GAUGE_WIDTH * max(0.0, min(100.0, pct_5h))) / 100.0
+        if fill_5h > 0.5:
+            painter.save()
+            painter.setClipPath(main_path)
+            c1, c2, _ = gauge_colors(pct_5h)
+            grad = QLinearGradient(GAUGE_LEFT, 0.0, GAUGE_LEFT + max(fill_5h, 1.0), 0.0)
+            grad.setColorAt(0.0, QColor(c1))
+            grad.setColorAt(1.0, QColor(c2))
+            painter.fillRect(QRectF(GAUGE_LEFT, 18.0, fill_5h, 4.0), grad)
+            painter.restore()
+
+        # 10 等分微刻度点（每 10% 一格）
+        painter.setPen(QPen(tick_col, 1.0))
+        for i in range(1, 10):
+            tx = GAUGE_LEFT + (GAUGE_WIDTH * i) / 10.0
+            painter.drawLine(QPoint(int(round(tx)), 18), QPoint(int(round(tx)), 21))
+
+        # 副血条：每周限额 (y=23, h=2)
+        wk_rect = QRectF(GAUGE_LEFT, 23.5, GAUGE_WIDTH, 2.0)
+        wk_path = QPainterPath()
+        wk_path.addRoundedRect(wk_rect, 1.0, 1.0)
+        painter.fillPath(wk_path, track_col)
+
+        fill_wk = (GAUGE_WIDTH * max(0.0, min(100.0, pct_wk))) / 100.0
+        if fill_wk > 0.5:
+            painter.save()
+            painter.setClipPath(wk_path)
+            w1, w2, _ = gauge_colors(pct_wk)
+            grad_w = QLinearGradient(GAUGE_LEFT, 0.0, GAUGE_LEFT + max(fill_wk, 1.0), 0.0)
+            grad_w.setColorAt(0.0, QColor(w1))
+            grad_w.setColorAt(1.0, QColor(w2))
+            painter.fillRect(QRectF(GAUGE_LEFT, 23.5, fill_wk, 2.0), grad_w)
+            painter.restore()
 
     def _screen_dpr_for_physical_point(self, px: int, py: int) -> float:
-        screens = QGuiApplication.screens()
-        for scr in screens:
+        for scr in QGuiApplication.screens():
             dpr = scr.devicePixelRatio() or 1.0
             g = scr.geometry()
-            # g 在 Qt 里可能是逻辑坐标，换算大致物理边界做匹配
             phys_rect = QRect(
                 int(round(g.x() * dpr)),
                 int(round(g.y() * dpr)),
@@ -672,12 +750,31 @@ class TopBarHud(QWidget):
         if self._dragging:
             return
 
-        win, fg_is_self = find_antigravity_window(self._own_pid)
+        dpr = float(self.devicePixelRatioF() or 1.0)
+        excl = (
+            int(round(self.x() * dpr)),
+            int(round(self.y() * dpr)),
+            int(round((self.x() + self.width()) * dpr)),
+            int(round((self.y() + self.height()) * dpr)),
+        )
+        win, fg_is_self = find_antigravity_window(
+            self._own_pid,
+            exclude_phys_rect=excl,
+            sample_color=(self.config.theme == "auto"),
+        )
+
+        # 实时跟随宿主表面色变化
+        if win and win.sampled_bg_hex:
+            self._sampled_hex = win.sampled_bg_hex
+        if self._sync_palette():
+            self.update()
+            if self.detail.isVisible():
+                self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
+
         hud_w = self.width()
         hud_h = self.height()
 
         if self.config.only_with_antigravity:
-            # 只要 Antigravity 存在且未最小化：要么前台是它/本 HUD，要么是并排半屏可见状态时融合在它自己的顶栏上
             is_split_visible = bool(win and not win.is_minimized and win.width <= 1200)
             if not win or win.is_minimized or (not win.is_foreground and not fg_is_self and not is_split_visible):
                 if self.isVisible():
@@ -691,25 +788,16 @@ class TopBarHud(QWidget):
 
         if self.config.dock_mode == "dock" and win and not win.is_minimized:
             rect = self._to_logical_rect(win)
-            # 动态避让左右顶栏内置按钮：适配全屏(>=1200)与半屏(如960px)布局
-            if sys.platform == "darwin":
-                left_pad, right_pad = (100, 220) if rect.width() < 1200 else (120, 280)
-            else:
-                left_pad, right_pad = (180, 275) if rect.width() < 1200 else (260, 350)
-            safe_left = rect.left() + left_pad
-            safe_right = rect.right() - right_pad
-
-            if safe_right - safe_left >= hud_w + 6:
-                ideal_x = safe_left + (safe_right - safe_left - hud_w) // 2 + self.config.dock_offset_x
-                target_x = max(safe_left, min(ideal_x, safe_right - hud_w))
-                target_y = rect.top() + 4
-            else:
-                # 若极窄窗口，下移到标题栏下方居中偏右避让主内容
-                target_x = rect.left() + max(8, min(rect.width() - hud_w - 16, (rect.width() - hud_w) // 2))
-                target_y = rect.top() + 38
-
+            target_x, target_y = compute_dock_geometry(
+                rect.left(),
+                rect.top(),
+                rect.width(),
+                hud_w=hud_w,
+                dock_offset_x=self.config.dock_offset_x,
+            )
             target_x, target_y = self._clamp_to_available_screen(target_x, target_y, hud_w, hud_h)
-            log_sig = f"dock:{win.process_name}:{rect.left()},{rect.top()},{rect.width()}x{rect.height()}->hud({target_x},{target_y})"
+            right_margin = (rect.left() + rect.width()) - (target_x + hud_w)
+            log_sig = f"dock:{win.process_name}:{rect.left()},{rect.top()},{rect.width()}x{rect.height()}->hud({target_x},{target_y},right_margin={right_margin})"
             if log_sig != self._last_dock_log:
                 self._last_dock_log = log_sig
                 logger.info("Window docked: %s", log_sig)
@@ -751,19 +839,16 @@ class TopBarHud(QWidget):
             self._position_detail()
             self.detail.show()
             self.detail.raise_()
-        self.btn_detail.setText("▴" if self.detail.isVisible() else "▾")
 
     def hide_detail(self) -> None:
         self.config.detail_pinned = False
         self.config.save()
         self.detail.hide()
-        self.btn_detail.setText("▾")
 
     def snap_to_dock(self) -> None:
         self.config.dock_mode = "dock"
         self.config.dock_offset_x = 0
         self.config.save()
-        self.btn_snap.setVisible(False)
         self.update_dock_position()
         if self.detail.isVisible():
             self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
@@ -776,7 +861,6 @@ class TopBarHud(QWidget):
             self.config.dock_mode = "dock"
             self.config.dock_offset_x = 0
         self.config.save()
-        self._apply_palette()
         self.update_dock_position()
         if self.detail.isVisible():
             self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
@@ -817,6 +901,14 @@ class TopBarHud(QWidget):
         if self.detail.isVisible():
             self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
 
+    def enterEvent(self, _event: object) -> None:
+        self._hovered = True
+        self.update()
+
+    def leaveEvent(self, _event: object) -> None:
+        self._hovered = False
+        self.update()
+
     def mousePressEvent(self, event: object) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
             self._dragging = True
@@ -850,7 +942,6 @@ class TopBarHud(QWidget):
                 self.config.dock_mode = "float"
                 self.config.free_pos = [self.x(), self.y()]
                 self.config.save()
-                self.btn_snap.setVisible(True)
                 if self.detail.isVisible():
                     self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
             else:
@@ -882,6 +973,11 @@ class TopBarHud(QWidget):
         )
         act_scope.triggered.connect(self.toggle_scope)
         menu.addAction(act_scope)
+
+        theme_names = {"auto": "自动跟随反重力", "dark": "固定深色", "light": "固定浅色"}
+        act_theme = QAction(f"🌗 主题: {theme_names.get(self.config.theme, '自动跟随反重力')}", self)
+        act_theme.triggered.connect(self.cycle_theme)
+        menu.addAction(act_theme)
 
         act_auto = QAction(
             "✓ 开机自启（已开启）" if self.config.autostart else "🚀 开启开机自启",

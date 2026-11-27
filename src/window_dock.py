@@ -1,4 +1,4 @@
-"""跨平台窗口融合吸附探测引擎（Windows Win32 API + macOS Quartz/AppKit）"""
+"""跨平台窗口融合吸附探测与顶栏真实像素采样引擎（Windows Win32/GDI + macOS Quartz/AppKit）"""
 from __future__ import annotations
 
 import os
@@ -20,6 +20,8 @@ class TargetWindowInfo:
     is_minimized: bool
     hwnd: int = 0
     is_physical_px: bool = True
+    sampled_bg_hex: Optional[str] = None
+    free_span: Optional[tuple[int, int]] = None
 
     @property
     def width(self) -> int:
@@ -41,9 +43,11 @@ if sys.platform == "win32":
     _user32 = ctypes.windll.user32
     _kernel32 = ctypes.windll.kernel32
     _dwmapi = ctypes.windll.dwmapi
+    _gdi32 = ctypes.windll.gdi32
 
     DWMWA_EXTENDED_FRAME_BOUNDS = 9
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    CLR_INVALID = 0xFFFFFFFF
 
     class _RECT(ctypes.Structure):
         _fields_ = [
@@ -89,7 +93,47 @@ if sys.platform == "win32":
         _user32.GetWindowTextW(wintypes.HWND(hwnd), buf, length + 1)
         return buf.value
 
-    def find_antigravity_window(own_pid: int) -> tuple[Optional[TargetWindowInfo], bool]:
+    def _sample_topbar_pixel_win(
+        left: int,
+        top: int,
+        width: int,
+        exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
+    ) -> Optional[str]:
+        """从宿主顶栏空白处采样真实像素 RGB（避开自身 HUD 矩形）"""
+        if width < 300:
+            return None
+        sample_y = top + 18
+        candidate_xs = [left + int(width * 0.42), left + int(width * 0.28), left + int(width * 0.56)]
+        sample_x = None
+        for cx in candidate_xs:
+            if exclude_phys_rect:
+                el, et, er, eb = exclude_phys_rect
+                if el <= cx <= er and et <= sample_y <= eb:
+                    continue
+            sample_x = cx
+            break
+        if sample_x is None:
+            return None
+
+        hdc = _user32.GetDC(0)
+        if not hdc:
+            return None
+        try:
+            colorref = int(_gdi32.GetPixel(hdc, sample_x, sample_y))
+            if colorref < 0 or colorref == CLR_INVALID:
+                return None
+            r = colorref & 0xFF
+            g = (colorref >> 8) & 0xFF
+            b = (colorref >> 16) & 0xFF
+            return f"#{r:02X}{g:02X}{b:02X}"
+        finally:
+            _user32.ReleaseDC(0, hdc)
+
+    def find_antigravity_window(
+        own_pid: int,
+        exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
+        sample_color: bool = False,
+    ) -> tuple[Optional[TargetWindowInfo], bool]:
         """返回 (最佳 Antigravity 窗口信息, 当前前台是否为自身 HUD 进程)"""
         fg_hwnd = int(_user32.GetForegroundWindow() or 0)
         fg_pid_val = wintypes.DWORD(0)
@@ -148,10 +192,19 @@ if sys.platform == "win32":
             ),
             reverse=True,
         )
-        return candidates[0], fg_is_self
+        best = candidates[0]
+        if sample_color and not best.is_minimized and best.is_foreground:
+            best.sampled_bg_hex = _sample_topbar_pixel_win(
+                best.left, best.top, best.width, exclude_phys_rect=exclude_phys_rect
+            )
+        return best, fg_is_self
 
 elif sys.platform == "darwin":
-    def find_antigravity_window(own_pid: int) -> tuple[Optional[TargetWindowInfo], bool]:
+    def find_antigravity_window(
+        own_pid: int,
+        exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
+        sample_color: bool = False,
+    ) -> tuple[Optional[TargetWindowInfo], bool]:
         """macOS 端使用 Quartz / AppKit 探测 Antigravity 主窗口（缺少 pyobjc 时优雅降级）"""
         try:
             from AppKit import NSWorkspace
@@ -206,5 +259,9 @@ elif sys.platform == "darwin":
         return candidates[0], fg_is_self
 
 else:
-    def find_antigravity_window(own_pid: int) -> tuple[Optional[TargetWindowInfo], bool]:
+    def find_antigravity_window(
+        own_pid: int,
+        exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
+        sample_color: bool = False,
+    ) -> tuple[Optional[TargetWindowInfo], bool]:
         return None, False
