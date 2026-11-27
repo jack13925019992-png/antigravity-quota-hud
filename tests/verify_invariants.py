@@ -1,4 +1,4 @@
-"""独立客观不变量验证脚本：检验颜色同源/对比度、几何零遮挡、数据守恒与血条单调递减"""
+"""独立客观不变量验证脚本：检验颜色同源/对比度、全窗口居中磁吸与全窗微放大、数据守恒与血条单调递减"""
 from __future__ import annotations
 
 import json
@@ -10,7 +10,15 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.hud_window import GAUGE_WIDTH, HUD_HEIGHT, HUD_WIDTH, compute_dock_geometry
+from src.hud_window import (
+    GAUGE_WIDTH,
+    HUD_FULL_HEIGHT,
+    HUD_FULL_WIDTH,
+    HUD_HEIGHT,
+    HUD_WIDTH,
+    compute_dock_geometry,
+    compute_hud_size,
+)
 from src.quota_service import QuotaTracker
 from src.theme import contrast_ratio, read_host_surface_color, relative_luminance, resolve_palette
 
@@ -52,18 +60,28 @@ def verify_geometry_non_occlusion() -> None:
             win_top = int(ws.get("y", win_top))
             win_width = int(ws.get("width", win_width))
 
-    hx, hy = compute_dock_geometry(win_left, win_top, win_width, hud_w=HUD_WIDTH, platform_name="win32")
+    hx, hy = compute_dock_geometry(win_left, win_top, win_width, hud_w=HUD_WIDTH, hud_h=HUD_HEIGHT, platform_name="win32")
     left_margin = hx - win_left
     right_margin = (win_left + win_width) - (hx + HUD_WIDTH)
 
-    assert HUD_WIDTH == 236 and HUD_HEIGHT == 28, f"胶囊尺寸异常: {HUD_WIDTH}x{HUD_HEIGHT}"
+    assert HUD_WIDTH == 236 and HUD_HEIGHT == 28, f"基准胶囊尺寸异常: {HUD_WIDTH}x{HUD_HEIGHT}"
     assert left_margin >= 220, f"左侧保留区不足 220px: 实际={left_margin}px"
     assert right_margin >= 360, f"右侧保留区不足 360px（可能遮挡 Open IDE）: 实际={right_margin}px"
+    assert abs(left_margin - right_margin) <= 1, f"半屏未以整个窗口居中: L={left_margin}, R={right_margin}"
+
+    # 验证全窗模式下自动按比例微放大并严格居中贴合顶栏
+    fw, fh, fscale = compute_hud_size(1920, 1040, 1920, 1040, is_maximized=True, is_fullscreen=False)
+    fx, fy = compute_dock_geometry(0, 0, 1920, hud_w=fw, hud_h=fh, platform_name="win32", is_maximized=True)
+    fl = fx
+    fr = 1920 - (fx + fw)
+    assert (fw, fh) == (HUD_FULL_WIDTH, HUD_FULL_HEIGHT), f"全窗放大尺寸异常: {fw}x{fh}"
+    assert abs(fl - fr) <= 1, f"全窗未严格居中: L={fl}, R={fr}"
+    assert fy + fh <= 38, f"全窗胶囊高度溢出顶栏: bottom={fy + fh}"
 
     print(
-        f"[PASS] Invariant-2 几何零遮挡: "
-        f"win=({win_left},{win_top},{win_width}), hud=({hx},{hy},{HUD_WIDTH}x{HUD_HEIGHT}), "
-        f"左留白={left_margin}px (>=220px), 右留白={right_margin}px (>=360px)"
+        f"[PASS] Invariant-2 全窗口居中磁吸与全窗微放大: "
+        f"半屏win=({win_left},{win_top},{win_width})->hud=({hx},{hy},{HUD_WIDTH}x{HUD_HEIGHT},L={left_margin},R={right_margin}); "
+        f"全窗1920->hud=({fx},{fy},{fw}x{fh},scale={fscale:.2f},L={fl},R={fr})"
     )
 
 

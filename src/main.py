@@ -1,8 +1,9 @@
-"""Antigravity Quota HUD 应用入口与托盘/后台采集调度"""
+"""Antigravity Quota HUD 应用入口与托盘/后台采集/实时磁吸事件调度"""
 from __future__ import annotations
 
 import logging
 import sys
+import time
 from logging.handlers import RotatingFileHandler
 from typing import Optional
 
@@ -15,6 +16,7 @@ from .config import HudConfig, get_log_path
 from .hud_window import TopBarHud
 from .quota_service import QuotaSnapshot, QuotaTracker
 from .theme import gauge_colors
+from .window_dock import NativeWindowTracker
 
 
 SINGLE_INSTANCE_KEY = "antigravity_quota_hud_single_instance_v1"
@@ -80,13 +82,19 @@ class HudController(QObject):
         self.config = HudConfig.load()
         self.tracker = QuotaTracker()
         self.hud = TopBarHud(self.config)
+        self._win_tracker = NativeWindowTracker()
         self._fetching = False
         self._thread: Optional[QThread] = None
         self._worker: Optional[FetchWorker] = None
         self._alerted_level = 100
+        self._pending_fast_sync = False
+        self._pending_full_sync = False
+        self._boost_until_ts = 0.0
 
         self.hud.request_refresh.connect(self.trigger_fetch)
         self.hud.request_quit.connect(self.quit_app)
+        self.hud.target_window_changed.connect(self._win_tracker.set_target_hwnd)
+        self.hud.window_motion_detected.connect(self._boost_tracking_rate)
 
         # 系统托盘
         self.tray = QSystemTrayIcon(_draw_tray_icon(None), self)
@@ -96,7 +104,7 @@ class HudController(QObject):
         self._act_show.triggered.connect(self.hud.toggle_detail)
         self._act_refresh = QAction("↻ 立即刷新算力", self)
         self._act_refresh.triggered.connect(self.trigger_fetch)
-        self._act_snap = QAction("🧲 吸附回反重力顶栏", self)
+        self._act_snap = QAction("🧲 居中磁吸回反重力顶栏", self)
         self._act_snap.triggered.connect(self.hud.snap_to_dock)
         self._act_scope = QAction("👁 切换仅随反重力 / 全局常驻", self)
         self._act_scope.triggered.connect(self.hud.toggle_scope)
@@ -113,10 +121,15 @@ class HudController(QObject):
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
 
-        # 窗口吸附追踪定时器（150ms 轻量追踪）
+        # 原生窗口事件 Hook（Windows 零延迟 WinEvent；macOS 走下方动态高频巡检）
+        self._has_native_hook = self._win_tracker.start(self._on_native_window_event)
+        self._idle_poll_ms = 110 if self._has_native_hook else 75
+        self._boost_poll_ms = 16 if sys.platform == "win32" else 24
+
+        # 自适应保底追踪定时器（静止低功耗，拖拽/缩放自动拉升到高刷紧跟）
         self.dock_timer = QTimer(self)
-        self.dock_timer.setInterval(150)
-        self.dock_timer.timeout.connect(self.hud.update_dock_position)
+        self.dock_timer.setInterval(self._idle_poll_ms)
+        self.dock_timer.timeout.connect(self._on_dock_timer)
         self.dock_timer.start()
 
         # 前端倒计时重绘定时器（每 10 秒刷新一次倒计时文本）
@@ -130,9 +143,61 @@ class HudController(QObject):
         self.fetch_timer.timeout.connect(self._on_fetch_timer)
         self.fetch_timer.start(self.config.refresh_seconds * 1000)
 
+        self.app.aboutToQuit.connect(self._win_tracker.stop)
+
         # 首次展示并立刻拉取一次实时数据
-        self.hud.update_dock_position()
+        self.hud.update_dock_position(fast=False)
         QTimer.singleShot(200, self.trigger_fetch)
+
+    def _boost_tracking_rate(self, duration_sec: float = 1.6) -> None:
+        self._boost_until_ts = max(self._boost_until_ts, time.monotonic() + duration_sec)
+        if self.dock_timer.interval() != self._boost_poll_ms:
+            self.dock_timer.setInterval(self._boost_poll_ms)
+
+    def _on_dock_timer(self) -> None:
+        now_ts = time.monotonic()
+        in_boost = now_ts < self._boost_until_ts
+        if not in_boost and self.dock_timer.interval() != self._idle_poll_ms:
+            self.dock_timer.setInterval(self._idle_poll_ms)
+        # 高刷期间走极速路径，静止巡检走完整路径（兼顾遮挡检测与主题色采样）
+        self.hud.update_dock_position(fast=in_boost)
+
+    def _on_native_window_event(self, kind: str, _hwnd: int) -> None:
+        if kind == "movesize_start":
+            self.hud.set_host_movesize_active(True)
+            self._boost_tracking_rate(2.5)
+            self._schedule_fast_sync()
+        elif kind == "movesize_end":
+            self.hud.set_host_movesize_active(False)
+            self._boost_tracking_rate(1.2)
+            self._schedule_full_sync()
+        elif kind == "location":
+            self._boost_tracking_rate(1.2)
+            self._schedule_fast_sync()
+        else:
+            self._boost_tracking_rate(0.8)
+            self._schedule_full_sync()
+
+    def _schedule_fast_sync(self) -> None:
+        if self._pending_fast_sync or self._pending_full_sync:
+            return
+        self._pending_fast_sync = True
+        QTimer.singleShot(0, self._flush_fast_sync)
+
+    def _flush_fast_sync(self) -> None:
+        self._pending_fast_sync = False
+        self.hud.update_dock_position(fast=True)
+
+    def _schedule_full_sync(self) -> None:
+        if self._pending_full_sync:
+            return
+        self._pending_full_sync = True
+        QTimer.singleShot(0, self._flush_full_sync)
+
+    def _flush_full_sync(self) -> None:
+        self._pending_full_sync = False
+        self._pending_fast_sync = False
+        self.hud.update_dock_position(fast=False)
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
@@ -221,6 +286,7 @@ class HudController(QObject):
             )
 
     def quit_app(self) -> None:
+        self._win_tracker.stop()
         self.dock_timer.stop()
         self.tick_timer.stop()
         self.fetch_timer.stop()
