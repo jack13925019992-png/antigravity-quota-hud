@@ -120,6 +120,42 @@ class QuotaServiceTest(unittest.TestCase):
         # 验证倒计时格式
         ref_now = datetime(2026, 11, 27, 15, 19, 42, tzinfo=timezone.utc)
         self.assertEqual(b5_2.format_countdown_short(ref_now), "4h00m")
+        self.assertEqual(snap1.find_primary_group("claude").keyword, "claude")
+
+    @patch("src.quota_service.find_agy_binary", return_value="agy")
+    @patch("src.quota_service.subprocess.run")
+    def test_stale_while_revalidate_fallback(self, mock_run, _mock_bin) -> None:
+        class ErrProc:
+            returncode = 1
+            stdout = ""
+            stderr = 'error: Eligibility check failed: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF'
+
+        mock_run.side_effect = [FakeProc(SAMPLE_JSON_1), ErrProc(), FakeProc(SAMPLE_JSON_2)]
+        tracker = QuotaTracker()
+
+        snap_ok = tracker.fetch()
+        self.assertTrue(snap_ok.ok)
+        self.assertFalse(snap_ok.stale)
+        self.assertEqual(tracker.consecutive_failures, 0)
+
+        # 瞬时网络抖动：返回失败计数递增，同时可构造完整保鲜快照不清空血条
+        snap_err = tracker.fetch()
+        self.assertFalse(snap_err.ok)
+        self.assertEqual(snap_err.consecutive_failures, 1)
+        self.assertEqual(tracker.consecutive_failures, 1)
+
+        stale = tracker.build_stale_fallback(snap_err.error)
+        self.assertIsNotNone(stale)
+        self.assertTrue(stale.ok)
+        self.assertTrue(stale.stale)
+        self.assertEqual(stale.consecutive_failures, 1)
+        self.assertEqual(len(stale.groups), 2)
+
+        # 恢复成功后连续失败计数归零
+        snap_rec = tracker.fetch()
+        self.assertTrue(snap_rec.ok)
+        self.assertFalse(snap_rec.stale)
+        self.assertEqual(tracker.consecutive_failures, 0)
 
 
 if __name__ == "__main__":

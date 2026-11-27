@@ -10,10 +10,13 @@ from src.hud_window import (
     HUD_MAX_HEIGHT,
     HUD_MAX_WIDTH,
     HUD_WIDTH,
+    TWIN_TRACK_HEIGHT_BASE,
     compute_dock_geometry,
     compute_hud_size,
     compute_magnetic_drag_preview,
+    compute_twin_track_layout,
 )
+from src.theme import ThemeSampleFilter, gauge_colors, weekly_gauge_colors
 from src.window_dock import classify_window_expansion, is_topbar_occluded_by_rects
 
 
@@ -129,6 +132,43 @@ class MagneticDockAndScalingTest(unittest.TestCase):
             classify_window_expansion((960, 0, 1920, 1040), (0, 0, 1920, 1080), (0, 0, 1920, 1040)),
             (False, False),
         )
+
+    def test_twin_track_symmetry_and_color_decoupling(self) -> None:
+        # 基准 236x28：等宽双生光纤轨严格等高 2.5px，不溢出底边
+        base_layout = compute_twin_track_layout(HUD_WIDTH, HUD_HEIGHT)
+        self.assertEqual(base_layout["track_h"], TWIN_TRACK_HEIGHT_BASE)
+        self.assertGreater(base_layout["track_gap"], 1.5)
+        self.assertLess(base_layout["bottom_y"], HUD_HEIGHT - 1.5)
+        self.assertAlmostEqual(
+            base_layout["wk_y"] - (base_layout["main_y"] + base_layout["track_h"]),
+            base_layout["track_gap"],
+            places=2,
+        )
+
+        # 全窗 276x32：等比放大且严格等高对称、不溢出底边
+        full_layout = compute_twin_track_layout(HUD_FULL_WIDTH, HUD_FULL_HEIGHT)
+        self.assertGreater(full_layout["track_h"], base_layout["track_h"])
+        self.assertLess(full_layout["bottom_y"], HUD_FULL_HEIGHT - 2.0)
+
+        # 色彩光学分层：充足态 Weekly 为冷调星光蓝，与 5H 翡翠绿解耦；<25% 才转预警色
+        c5_ok = gauge_colors(85.0)
+        cw_ok = weekly_gauge_colors(85.0, is_dark=True)
+        self.assertNotEqual(c5_ok[0], cw_ok[0])
+        cw_warn = weekly_gauge_colors(20.0, is_dark=True)
+        self.assertEqual(cw_warn[2], "#F59E0B")
+        cw_crit = weekly_gauge_colors(10.0, is_dark=True)
+        self.assertEqual(cw_crit[2], "#EF4444")
+
+    def test_theme_sample_anti_flash_filter(self) -> None:
+        flt = ThemeSampleFilter(confirm_frames=2)
+        self.assertEqual(flt.feed("#111114"), "#111114")
+        # 单帧白色弹窗掠过不应触发闪白
+        self.assertEqual(flt.feed("#FFFFFF"), "#111114")
+        # 回到深色后重设防抖计数
+        self.assertEqual(flt.feed("#070708"), "#070708")
+        # 再次单帧白仍拦截，连续第二帧确认浅色才翻转
+        self.assertEqual(flt.feed("#FFFFFF"), "#070708")
+        self.assertEqual(flt.feed("#F8FAFC"), "#F8FAFC")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""独立客观不变量验证脚本：检验颜色同源/对比度、全窗口居中磁吸与全窗微放大、数据守恒与血条单调递减"""
+"""独立客观不变量验证脚本：检验颜色同源/对比度、全窗口居中磁吸与全窗微放大、数据守恒与等宽双生光纤轨"""
 from __future__ import annotations
 
 import json
@@ -16,11 +16,21 @@ from src.hud_window import (
     HUD_FULL_WIDTH,
     HUD_HEIGHT,
     HUD_WIDTH,
+    TWIN_TRACK_HEIGHT_BASE,
     compute_dock_geometry,
     compute_hud_size,
+    compute_twin_track_layout,
 )
 from src.quota_service import QuotaTracker
-from src.theme import contrast_ratio, read_host_surface_color, relative_luminance, resolve_palette
+from src.theme import (
+    ThemeSampleFilter,
+    contrast_ratio,
+    gauge_colors,
+    read_host_surface_color,
+    relative_luminance,
+    resolve_palette,
+    weekly_gauge_colors,
+)
 
 
 def verify_color_homogeneity_and_contrast() -> None:
@@ -41,15 +51,19 @@ def verify_color_homogeneity_and_contrast() -> None:
     assert light_pal.is_dark is False, "宿主切为 #FFFFFF 时应自动翻转为浅色"
     assert light_cr >= 14.0, f"浅色对比度不足: {light_cr:.2f}:1"
 
+    # 验证单帧闪白滤波
+    flt = ThemeSampleFilter(confirm_frames=2)
+    assert flt.feed(host_hex) == host_hex.upper()
+    assert flt.feed("#FFFFFF") == host_hex.upper(), "单帧 #FFFFFF 不应引起胶囊闪白"
+
     print(
-        f"[PASS] Invariant-1 颜色同源与对比度: "
+        f"[PASS] Invariant-1 颜色同源、对比度与防闪白: "
         f"host={host_hex}(Y={host_lum:.4f}) -> hud={dark_pal.pill_bg_hex}(Y={hud_lum:.4f}), "
         f"深色对比度={dark_cr:.2f}:1 (>=14:1), 浅色翻转对比度={light_cr:.2f}:1 (>=14:1)"
     )
 
 
 def verify_geometry_non_occlusion() -> None:
-    # 优先读取真实窗口状态文件，否则回退当前实测窗口尺寸 (961, 0, 958, 1039)
     win_left, win_top, win_width = 961, 0, 958
     appdata = os.environ.get("APPDATA")
     if appdata:
@@ -69,7 +83,6 @@ def verify_geometry_non_occlusion() -> None:
     assert right_margin >= 360, f"右侧保留区不足 360px（可能遮挡 Open IDE）: 实际={right_margin}px"
     assert abs(left_margin - right_margin) <= 1, f"半屏未以整个窗口居中: L={left_margin}, R={right_margin}"
 
-    # 验证全窗模式下自动按比例微放大并严格居中贴合顶栏
     fw, fh, fscale = compute_hud_size(1920, 1040, 1920, 1040, is_maximized=True, is_fullscreen=False)
     fx, fy = compute_dock_geometry(0, 0, 1920, hud_w=fw, hud_h=fh, platform_name="win32", is_maximized=True)
     fl = fx
@@ -97,7 +110,6 @@ def verify_data_conservation_and_monotonic_bar() -> None:
             total = round(b.remaining_pct + b.used_pct, 1)
             assert total == 100.0, f"守恒校验失败: {b.remaining_pct} + {b.used_pct} = {total}"
 
-    # 校验单调递减映射
     for pct in (100.0, 80.5, 64.2, 30.0, 0.0):
         widths.append((pct, round(GAUGE_WIDTH * pct / 100.0, 2)))
     for i in range(len(widths) - 1):
@@ -114,8 +126,27 @@ def verify_data_conservation_and_monotonic_bar() -> None:
     )
 
 
+def verify_twin_track_symmetry_and_decoupling() -> None:
+    base_l = compute_twin_track_layout(HUD_WIDTH, HUD_HEIGHT)
+    full_l = compute_twin_track_layout(HUD_FULL_WIDTH, HUD_FULL_HEIGHT)
+    assert base_l["track_h"] == TWIN_TRACK_HEIGHT_BASE == 2.5, f"基准双轨高度异常: {base_l}"
+    assert base_l["bottom_y"] <= HUD_HEIGHT - 2.0, f"基准双轨底边距不足: {base_l}"
+    assert full_l["bottom_y"] <= HUD_FULL_HEIGHT - 2.0, f"全窗双轨底边距不足: {full_l}"
+
+    c5 = gauge_colors(80.0)
+    cw = weekly_gauge_colors(80.0, is_dark=True)
+    assert c5[0] != cw[0], "5H 与 Weekly 充足态颜色应解耦"
+    print(
+        f"[PASS] Invariant-4 等宽双生光纤轨与色彩分层: "
+        f"基准轨高={base_l['track_h']}px(间距={base_l['track_gap']}px), "
+        f"全窗轨高={full_l['track_h']}px(间距={full_l['track_gap']}px), "
+        f"5H={c5[0]} vs Weekly={cw[0]}"
+    )
+
+
 if __name__ == "__main__":
     verify_color_homogeneity_and_contrast()
     verify_geometry_non_occlusion()
     verify_data_conservation_and_monotonic_bar()
+    verify_twin_track_symmetry_and_decoupling()
     print("[ALL INVARIANTS VERIFIED]")

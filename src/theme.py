@@ -1,4 +1,4 @@
-"""跨平台主题检测与宿主表面同源配色方案（自动跟随 Antigravity 深浅色表面）"""
+"""跨平台主题检测、双轨光学色彩解耦与防闪白采样滤波（自动跟随 Antigravity 深浅色表面）"""
 from __future__ import annotations
 
 import json
@@ -20,6 +20,7 @@ class ThemePalette:
     pill_bg: str
     pill_border: str
     pill_hover_bg: str
+    pill_inner_highlight: str
     # 详情面板
     panel_bg: str
     panel_border: str
@@ -49,20 +50,21 @@ DARK_PALETTE = ThemePalette(
     host_surface_hex="#070708",
     pill_bg_hex="#0D0E12",
     pill_bg="rgba(13, 14, 18, 248)",
-    pill_border="rgba(255, 255, 255, 34)",
+    pill_border="rgba(255, 255, 255, 32)",
     pill_hover_bg="rgba(22, 24, 30, 252)",
-    panel_bg="rgba(14, 15, 20, 248)",
+    pill_inner_highlight="rgba(255, 255, 255, 30)",
+    panel_bg="rgba(14, 15, 20, 246)",
     panel_border="rgba(255, 255, 255, 32)",
     card_bg="rgba(24, 26, 34, 232)",
     card_border="rgba(255, 255, 255, 20)",
     text_primary="#F3F4F6",
     text_secondary="#B8BFC9",
     text_muted="#8A93A2",
-    divider="rgba(255, 255, 255, 24)",
-    track_bg="rgba(255, 255, 255, 28)",
-    track_tick="rgba(255, 255, 255, 48)",
-    btn_bg="rgba(255, 255, 255, 16)",
-    btn_hover="rgba(255, 255, 255, 30)",
+    divider="rgba(255, 255, 255, 22)",
+    track_bg="rgba(255, 255, 255, 24)",
+    track_tick="rgba(255, 255, 255, 42)",
+    btn_bg="rgba(255, 255, 255, 14)",
+    btn_hover="rgba(255, 255, 255, 28)",
     btn_active_bg="rgba(59, 130, 246, 56)",
     btn_active_text="#93C5FD",
     delta_down="#FB923C",
@@ -75,21 +77,22 @@ LIGHT_PALETTE = ThemePalette(
     host_surface_hex="#F8FAFC",
     pill_bg_hex="#F8FAFC",
     pill_bg="rgba(248, 250, 252, 248)",
-    pill_border="rgba(15, 23, 42, 28)",
+    pill_border="rgba(15, 23, 42, 26)",
     pill_hover_bg="rgba(255, 255, 255, 252)",
+    pill_inner_highlight="rgba(255, 255, 255, 220)",
     panel_bg="rgba(252, 253, 255, 248)",
-    panel_border="rgba(15, 23, 42, 26)",
+    panel_border="rgba(15, 23, 42, 24)",
     card_bg="rgba(241, 245, 249, 236)",
-    card_border="rgba(15, 23, 42, 18)",
+    card_border="rgba(15, 23, 42, 16)",
     text_primary="#0F172A",
     text_secondary="#475569",
     text_muted="#64748B",
-    divider="rgba(15, 23, 42, 22)",
-    track_bg="rgba(15, 23, 42, 24)",
-    track_tick="rgba(15, 23, 42, 42)",
-    btn_bg="rgba(15, 23, 42, 10)",
-    btn_hover="rgba(15, 23, 42, 22)",
-    btn_active_bg="rgba(37, 99, 235, 32)",
+    divider="rgba(15, 23, 42, 20)",
+    track_bg="rgba(15, 23, 42, 20)",
+    track_tick="rgba(15, 23, 42, 36)",
+    btn_bg="rgba(15, 23, 42, 9)",
+    btn_hover="rgba(15, 23, 42, 20)",
+    btn_active_bg="rgba(37, 99, 235, 30)",
     btn_active_text="#1D4ED8",
     delta_down="#EA580C",
     delta_up="#059669",
@@ -156,6 +159,55 @@ def contrast_ratio(hex1: str, hex2: str) -> float:
     return (lighter + 0.05) / (darker + 0.05)
 
 
+class ThemeSampleFilter:
+    """实时采样防闪白滤波器：明暗极性翻转须连续多帧一致确认，过滤单帧弹窗掠过噪点"""
+
+    def __init__(self, confirm_frames: int = 2) -> None:
+        self._confirm_frames = max(1, int(confirm_frames))
+        self._stable_hex: Optional[str] = None
+        self._stable_is_dark: Optional[bool] = None
+        self._pending_is_dark: Optional[bool] = None
+        self._pending_hits: int = 0
+
+    @property
+    def stable_hex(self) -> Optional[str]:
+        return self._stable_hex
+
+    def feed(self, sampled_hex: Optional[str]) -> Optional[str]:
+        if not sampled_hex:
+            return self._stable_hex
+        try:
+            cand_dark = relative_luminance(sampled_hex) < 0.35
+        except ValueError:
+            return self._stable_hex
+
+        if self._stable_is_dark is None:
+            self._stable_hex = sampled_hex.upper()
+            self._stable_is_dark = cand_dark
+            self._pending_is_dark = None
+            self._pending_hits = 0
+            return self._stable_hex
+
+        if cand_dark == self._stable_is_dark:
+            self._stable_hex = sampled_hex.upper()
+            self._pending_is_dark = None
+            self._pending_hits = 0
+            return self._stable_hex
+
+        if self._pending_is_dark == cand_dark:
+            self._pending_hits += 1
+        else:
+            self._pending_is_dark = cand_dark
+            self._pending_hits = 1
+
+        if self._pending_hits >= self._confirm_frames:
+            self._stable_hex = sampled_hex.upper()
+            self._stable_is_dark = cand_dark
+            self._pending_is_dark = None
+            self._pending_hits = 0
+        return self._stable_hex
+
+
 def detect_system_dark() -> bool:
     """跨平台检测操作系统当前深色模式"""
     if sys.platform == "win32":
@@ -194,20 +246,21 @@ def _build_dark_from_host(host_hex: str) -> ThemePalette:
         host_surface_hex=host_hex,
         pill_bg_hex=pill_hex,
         pill_bg=f"rgba({pr}, {pg}, {pb}, 248)",
-        pill_border="rgba(255, 255, 255, 34)",
+        pill_border="rgba(255, 255, 255, 32)",
         pill_hover_bg=f"rgba({min(255, pr + 8)}, {min(255, pg + 8)}, {min(255, pb + 10)}, 252)",
-        panel_bg=f"rgba({pr}, {pg}, {pb}, 248)",
+        pill_inner_highlight="rgba(255, 255, 255, 30)",
+        panel_bg=f"rgba({pr}, {pg}, {pb}, 246)",
         panel_border="rgba(255, 255, 255, 32)",
         card_bg="rgba(24, 26, 34, 232)",
         card_border="rgba(255, 255, 255, 20)",
         text_primary="#F3F4F6",
         text_secondary="#B8BFC9",
         text_muted="#8A93A2",
-        divider="rgba(255, 255, 255, 24)",
-        track_bg="rgba(255, 255, 255, 28)",
-        track_tick="rgba(255, 255, 255, 48)",
-        btn_bg="rgba(255, 255, 255, 16)",
-        btn_hover="rgba(255, 255, 255, 30)",
+        divider="rgba(255, 255, 255, 22)",
+        track_bg="rgba(255, 255, 255, 24)",
+        track_tick="rgba(255, 255, 255, 42)",
+        btn_bg="rgba(255, 255, 255, 14)",
+        btn_hover="rgba(255, 255, 255, 28)",
         btn_active_bg="rgba(59, 130, 246, 56)",
         btn_active_text="#93C5FD",
         delta_down="#FB923C",
@@ -225,21 +278,22 @@ def _build_light_from_host(host_hex: str) -> ThemePalette:
         host_surface_hex=host_hex,
         pill_bg_hex=pill_hex,
         pill_bg=f"rgba({pr}, {pg}, {pb}, 248)",
-        pill_border="rgba(15, 23, 42, 28)",
+        pill_border="rgba(15, 23, 42, 26)",
         pill_hover_bg="rgba(255, 255, 255, 252)",
+        pill_inner_highlight="rgba(255, 255, 255, 220)",
         panel_bg="rgba(252, 253, 255, 248)",
-        panel_border="rgba(15, 23, 42, 26)",
+        panel_border="rgba(15, 23, 42, 24)",
         card_bg="rgba(241, 245, 249, 236)",
-        card_border="rgba(15, 23, 42, 18)",
+        card_border="rgba(15, 23, 42, 16)",
         text_primary="#0F172A",
         text_secondary="#475569",
         text_muted="#64748B",
-        divider="rgba(15, 23, 42, 22)",
-        track_bg="rgba(15, 23, 42, 24)",
-        track_tick="rgba(15, 23, 42, 42)",
-        btn_bg="rgba(15, 23, 42, 10)",
-        btn_hover="rgba(15, 23, 42, 22)",
-        btn_active_bg="rgba(37, 99, 235, 32)",
+        divider="rgba(15, 23, 42, 20)",
+        track_bg="rgba(15, 23, 42, 20)",
+        track_tick="rgba(15, 23, 42, 36)",
+        btn_bg="rgba(15, 23, 42, 9)",
+        btn_hover="rgba(15, 23, 42, 20)",
+        btn_active_bg="rgba(37, 99, 235, 30)",
         btn_active_text="#1D4ED8",
         delta_down="#EA580C",
         delta_up="#059669",
@@ -252,7 +306,7 @@ def resolve_palette(theme_setting: str, sampled_hex: Optional[str] = None) -> Th
     if theme_setting == "light":
         return LIGHT_PALETTE
 
-    # auto 模式：优先使用宿主实时采样色或 app_storage.json 原始表面色，最后才回退 OS 主题
+    # auto 模式：优先使用宿主 app_storage.json 权威表面色或经过滤波的实时采样色，最后回退 OS 主题
     host_hex = sampled_hex or read_host_surface_color()
     if host_hex:
         try:
@@ -267,9 +321,20 @@ def resolve_palette(theme_setting: str, sampled_hex: Optional[str] = None) -> Th
 
 
 def gauge_colors(remaining_pct: float) -> tuple[str, str, str]:
-    """根据剩余百分比返回 (起点色, 终点色, 文字强调色) — 剩余越多越绿，消耗越多越红"""
+    """5H 主轨语义色 (起点色, 终点色, 文字强调色) — 剩余越多越清透，消耗越多越暖红"""
     if remaining_pct >= 50.0:
         return ("#10B981", "#34D399", "#10B981")
     if remaining_pct >= 20.0:
-        return ("#F59E0B", "#FBBF24", "#D97706")
+        return ("#F59E0B", "#FBBF24", "#F59E0B")
     return ("#EF4444", "#F87171", "#EF4444")
+
+
+def weekly_gauge_colors(remaining_pct: float, is_dark: bool = True) -> tuple[str, str, str]:
+    """Weekly 副轨光学分层色：平时采用沉稳冷调星光蓝托底（与 5H 解耦不撞色），低于 25% 才唤醒预警色"""
+    if remaining_pct < 15.0:
+        return ("#DC2626", "#F87171", "#EF4444")
+    if remaining_pct < 25.0:
+        return ("#D97706", "#FBBF24", "#F59E0B")
+    if is_dark:
+        return ("#5B84B8", "#93B8E8", "#93C5FD")
+    return ("#64748B", "#3B82F6", "#2563EB")

@@ -1,4 +1,4 @@
-"""官方零消耗 Antigravity 配额数据引擎（兼容 Windows 与 macOS）"""
+"""官方零消耗 Antigravity 配额数据引擎（兼容 Windows 与 macOS，支持 Stale-While-Revalidate 保鲜容错）"""
 from __future__ import annotations
 
 import json
@@ -76,6 +76,16 @@ class QuotaGroup:
             return "Claude/GPT"
         return self.name
 
+    @property
+    def keyword(self) -> str:
+        low = self.name.lower()
+        if "gemini" in low:
+            return "gemini"
+        if "claude" in low or "gpt" in low:
+            return "claude"
+        parts = low.split()
+        return parts[0] if parts else low
+
     def get_bucket(self, window: str) -> Optional[QuotaBucket]:
         for b in self.buckets:
             if b.window.lower() == window.lower():
@@ -90,6 +100,8 @@ class QuotaSnapshot:
     groups: list[QuotaGroup] = field(default_factory=list)
     error: str = ""
     agy_path: str = ""
+    stale: bool = False
+    consecutive_failures: int = 0
 
     def find_primary_group(self, keyword: str = "gemini") -> Optional[QuotaGroup]:
         kw = keyword.lower().strip()
@@ -139,26 +151,53 @@ def _parse_iso_utc(value: str) -> Optional[datetime]:
 
 
 class QuotaTracker:
-    """带会话基线与单次增量追踪的配额采集器"""
+    """带会话基线、单次增量追踪与保鲜容错状态的配额采集器"""
 
     def __init__(self) -> None:
         self._baseline: dict[str, float] = {}
         self._previous: dict[str, float] = {}
         self._last_good: Optional[QuotaSnapshot] = None
+        self._consecutive_failures: int = 0
 
     @property
     def last_good(self) -> Optional[QuotaSnapshot]:
         return self._last_good
 
+    @property
+    def consecutive_failures(self) -> int:
+        return self._consecutive_failures
+
+    def _fail(self, now: datetime, error: str, agy_path: str = "") -> QuotaSnapshot:
+        self._consecutive_failures += 1
+        return QuotaSnapshot(
+            ok=False,
+            fetched_at=now,
+            error=error,
+            agy_path=agy_path,
+            stale=False,
+            consecutive_failures=self._consecutive_failures,
+        )
+
+    def build_stale_fallback(self, error: str) -> Optional[QuotaSnapshot]:
+        """当存在历史有效数据时构造保鲜降级快照（不清空血条、不闪红惊扰）"""
+        good = self._last_good
+        if good is None:
+            return None
+        return QuotaSnapshot(
+            ok=True,
+            fetched_at=good.fetched_at,
+            groups=good.groups,
+            error=error,
+            agy_path=good.agy_path,
+            stale=True,
+            consecutive_failures=self._consecutive_failures,
+        )
+
     def fetch(self) -> QuotaSnapshot:
         now = datetime.now(timezone.utc)
         agy = find_agy_binary()
         if not agy:
-            return QuotaSnapshot(
-                ok=False,
-                fetched_at=now,
-                error="未找到官方 agy CLI，请先安装 Antigravity CLI",
-            )
+            return self._fail(now, "未找到官方 agy CLI，请先安装 Antigravity CLI")
 
         env = os.environ.copy()
         env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
@@ -180,31 +219,31 @@ class QuotaTracker:
                 **kwargs,
             )
         except subprocess.TimeoutExpired:
-            return QuotaSnapshot(ok=False, fetched_at=now, error="查询超时，点击刷新重试", agy_path=agy)
+            return self._fail(now, "查询超时，点击刷新重试", agy_path=agy)
         except OSError as exc:
-            return QuotaSnapshot(ok=False, fetched_at=now, error=f"启动 agy 失败: {exc}", agy_path=agy)
+            return self._fail(now, f"启动 agy 失败: {exc}", agy_path=agy)
 
         raw_out = (proc.stdout or "").strip()
         if proc.returncode != 0 or not raw_out:
             err_msg = (proc.stderr or "").strip()[:120] or f"退出码 {proc.returncode}"
-            return QuotaSnapshot(ok=False, fetched_at=now, error=f"读取失败: {err_msg}", agy_path=agy)
+            return self._fail(now, f"读取失败: {err_msg}", agy_path=agy)
 
         start = raw_out.find("{")
         end = raw_out.rfind("}")
         if start < 0 or end <= start:
-            return QuotaSnapshot(ok=False, fetched_at=now, error="返回格式异常", agy_path=agy)
+            return self._fail(now, "返回格式异常", agy_path=agy)
 
         try:
             payload = json.loads(raw_out[start : end + 1])
         except json.JSONDecodeError as exc:
-            return QuotaSnapshot(ok=False, fetched_at=now, error=f"JSON 解析失败: {exc}", agy_path=agy)
+            return self._fail(now, f"JSON 解析失败: {exc}", agy_path=agy)
 
         if payload.get("status") != "SUCCESS":
-            return QuotaSnapshot(ok=False, fetched_at=now, error="未登录或官方接口返回失败", agy_path=agy)
+            return self._fail(now, "未登录或官方接口返回失败", agy_path=agy)
 
         cmd = payload.get("command") or {}
         if cmd.get("name") != "usage":
-            return QuotaSnapshot(ok=False, fetched_at=now, error="非 /usage 响应", agy_path=agy)
+            return self._fail(now, "非 /usage 响应", agy_path=agy)
 
         raw_groups = (cmd.get("data") or {}).get("groups") or []
         groups: list[QuotaGroup] = []
@@ -255,6 +294,14 @@ class QuotaTracker:
                 groups.append(QuotaGroup(name=g_name, description=g_desc, buckets=buckets))
 
         self._previous.update(current_values)
-        snap = QuotaSnapshot(ok=True, fetched_at=now, groups=groups, agy_path=agy)
+        self._consecutive_failures = 0
+        snap = QuotaSnapshot(
+            ok=True,
+            fetched_at=now,
+            groups=groups,
+            agy_path=agy,
+            stale=False,
+            consecutive_failures=0,
+        )
         self._last_good = snap
         return snap

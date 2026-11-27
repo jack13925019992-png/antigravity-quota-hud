@@ -1,4 +1,4 @@
-"""Antigravity Quota HUD 应用入口与托盘/后台采集/实时磁吸事件调度"""
+"""Antigravity Quota HUD 应用入口与双环托盘/静默容错采集/实时磁吸事件调度"""
 from __future__ import annotations
 
 import logging
@@ -15,7 +15,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from .config import HudConfig, get_log_path
 from .hud_window import TopBarHud
 from .quota_service import QuotaSnapshot, QuotaTracker
-from .theme import gauge_colors
+from .theme import gauge_colors, weekly_gauge_colors
 from .window_dock import NativeWindowTracker
 
 
@@ -46,31 +46,58 @@ class FetchWorker(QObject):
         self.finished.emit(snap)
 
 
-def _draw_tray_icon(remaining_pct: Optional[float]) -> QIcon:
-    pix = QPixmap(64, 64)
+def _draw_tray_icon(
+    pct_5h: Optional[float],
+    pct_wk: Optional[float] = None,
+    is_stale: bool = False,
+) -> QIcon:
+    """高分屏 Apple Watch 风格双环托盘图标（外环 5H 实时额度，内环 Weekly 周额度）"""
+    size = 128
+    pix = QPixmap(size, size)
     pix.fill(Qt.GlobalColor.transparent)
     painter = QPainter(pix)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    if is_stale:
+        painter.setOpacity(0.78)
 
     bg = QColor("#111827")
     painter.setBrush(bg)
-    painter.setPen(QColor(255, 255, 255, 40))
-    painter.drawRoundedRect(4, 4, 56, 56, 16, 16)
+    painter.setPen(QColor(255, 255, 255, 38))
+    painter.drawRoundedRect(8, 8, 112, 112, 32, 32)
 
-    pct = 100.0 if remaining_pct is None else max(0.0, min(100.0, remaining_pct))
-    c_start, _, _ = gauge_colors(pct)
-    ring_color = QColor("#9CA3AF") if remaining_pct is None else QColor(c_start)
+    p5 = 100.0 if pct_5h is None else max(0.0, min(100.0, float(pct_5h)))
+    c5_start, _, _ = gauge_colors(p5)
+    outer_col = QColor("#9CA3AF") if pct_5h is None else QColor(c5_start)
 
     pen = painter.pen()
-    pen.setColor(QColor(255, 255, 255, 36))
-    pen.setWidth(7)
-    painter.setPen(pen)
-    painter.drawArc(14, 14, 36, 36, 0, 360 * 16)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
 
-    pen.setColor(ring_color)
+    # 外环（5H）
+    pen.setColor(QColor(255, 255, 255, 32))
+    pen.setWidth(11)
     painter.setPen(pen)
-    span = int(round(-(pct / 100.0) * 360 * 16))
-    painter.drawArc(14, 14, 36, 36, 90 * 16, span)
+    painter.drawArc(22, 22, 84, 84, 0, 360 * 16)
+
+    pen.setColor(outer_col)
+    painter.setPen(pen)
+    span_outer = int(round(-(p5 / 100.0) * 360 * 16))
+    painter.drawArc(22, 22, 84, 84, 90 * 16, span_outer)
+
+    # 内环（Weekly）
+    pw = p5 if pct_wk is None else max(0.0, min(100.0, float(pct_wk)))
+    cw_start, _, _ = weekly_gauge_colors(pw, is_dark=True)
+    inner_col = QColor("#64748B") if pct_wk is None else QColor(cw_start)
+
+    pen.setColor(QColor(255, 255, 255, 24))
+    pen.setWidth(9)
+    painter.setPen(pen)
+    painter.drawArc(41, 41, 46, 46, 0, 360 * 16)
+
+    pen.setColor(inner_col)
+    painter.setPen(pen)
+    span_inner = int(round(-(pw / 100.0) * 360 * 16))
+    painter.drawArc(41, 41, 46, 46, 90 * 16, span_inner)
+
     painter.end()
     return QIcon(pix)
 
@@ -91,7 +118,8 @@ class HudController(QObject):
         self._pending_full_sync = False
         self._boost_until_ts = 0.0
 
-        self.hud.request_refresh.connect(self.trigger_fetch)
+        self.hud.request_refresh.connect(lambda: self.trigger_fetch(manual=False))
+        self.hud.request_manual_refresh.connect(lambda: self.trigger_fetch(manual=True))
         self.hud.request_quit.connect(self.quit_app)
         self.hud.target_window_changed.connect(self._win_tracker.set_target_hwnd)
         self.hud.window_motion_detected.connect(self._boost_tracking_rate)
@@ -103,7 +131,7 @@ class HudController(QObject):
         self._act_show = QAction("展开/收起详表", self)
         self._act_show.triggered.connect(self.hud.toggle_detail)
         self._act_refresh = QAction("↻ 立即刷新算力", self)
-        self._act_refresh.triggered.connect(self.trigger_fetch)
+        self._act_refresh.triggered.connect(lambda: self.trigger_fetch(manual=True))
         self._act_snap = QAction("🧲 居中磁吸回反重力顶栏", self)
         self._act_snap.triggered.connect(self.hud.snap_to_dock)
         self._act_scope = QAction("👁 切换仅随反重力 / 全局常驻", self)
@@ -121,21 +149,22 @@ class HudController(QObject):
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
 
-        # 原生窗口事件 Hook（Windows 零延迟 WinEvent；macOS 走下方动态高频巡检）
+        # 原生窗口事件 Hook（Windows 零延迟 WinEvent；macOS 走自适应高频巡检）
         self._has_native_hook = self._win_tracker.start(self._on_native_window_event)
         self._idle_poll_ms = 110 if self._has_native_hook else 75
+        self._hidden_poll_ms = 260 if self._has_native_hook else 160
         self._boost_poll_ms = 16 if sys.platform == "win32" else 24
 
-        # 自适应保底追踪定时器（静止低功耗，拖拽/缩放自动拉升到高刷紧跟）
+        # 自适应保底追踪定时器（静止低功耗，隐藏再降频，拖拽/缩放自动拉升到高刷紧跟）
         self.dock_timer = QTimer(self)
         self.dock_timer.setInterval(self._idle_poll_ms)
         self.dock_timer.timeout.connect(self._on_dock_timer)
         self.dock_timer.start()
 
-        # 前端倒计时重绘定时器（每 10 秒刷新一次倒计时文本）
+        # 前端倒计时重绘定时器（每 10 秒刷新一次，隐藏态自动跳过节省 CPU）
         self.tick_timer = QTimer(self)
         self.tick_timer.setInterval(10_000)
-        self.tick_timer.timeout.connect(self.hud.render_now)
+        self.tick_timer.timeout.connect(self._on_tick_timer)
         self.tick_timer.start()
 
         # 后台数据刷新定时器
@@ -143,11 +172,16 @@ class HudController(QObject):
         self.fetch_timer.timeout.connect(self._on_fetch_timer)
         self.fetch_timer.start(self.config.refresh_seconds * 1000)
 
+        # 网络瞬断静默重试定时器（单次触发，避免偶发 EOF 闪红惊扰）
+        self._retry_timer = QTimer(self)
+        self._retry_timer.setSingleShot(True)
+        self._retry_timer.timeout.connect(lambda: self.trigger_fetch(manual=False))
+
         self.app.aboutToQuit.connect(self._win_tracker.stop)
 
         # 首次展示并立刻拉取一次实时数据
         self.hud.update_dock_position(fast=False)
-        QTimer.singleShot(200, self.trigger_fetch)
+        QTimer.singleShot(200, lambda: self.trigger_fetch(manual=False))
 
     def _boost_tracking_rate(self, duration_sec: float = 1.6) -> None:
         self._boost_until_ts = max(self._boost_until_ts, time.monotonic() + duration_sec)
@@ -157,10 +191,21 @@ class HudController(QObject):
     def _on_dock_timer(self) -> None:
         now_ts = time.monotonic()
         in_boost = now_ts < self._boost_until_ts
-        if not in_boost and self.dock_timer.interval() != self._idle_poll_ms:
-            self.dock_timer.setInterval(self._idle_poll_ms)
-        # 高刷期间走极速路径，静止巡检走完整路径（兼顾遮挡检测与主题色采样）
+        if in_boost:
+            desired = self._boost_poll_ms
+        elif not self.hud.isVisible():
+            desired = self._hidden_poll_ms
+        else:
+            desired = self._idle_poll_ms
+
+        if self.dock_timer.interval() != desired:
+            self.dock_timer.setInterval(desired)
+
         self.hud.update_dock_position(fast=in_boost)
+
+    def _on_tick_timer(self) -> None:
+        if self.hud.isVisible() or self.hud.detail.isVisible():
+            self.hud.render_now()
 
     def _on_native_window_event(self, kind: str, _hwnd: int) -> None:
         if kind == "movesize_start":
@@ -208,13 +253,13 @@ class HudController(QObject):
         desired_ms = self.config.refresh_seconds * 1000
         if self.fetch_timer.interval() != desired_ms:
             self.fetch_timer.setInterval(desired_ms)
-        self.trigger_fetch()
+        self.trigger_fetch(manual=False)
 
-    def trigger_fetch(self) -> None:
+    def trigger_fetch(self, manual: bool = False) -> None:
         if self._fetching:
             return
         self._fetching = True
-        self.hud.set_refreshing(True)
+        self.hud.set_refreshing(True, manual=manual)
 
         self._thread = QThread(self)
         self._worker = FetchWorker(self.tracker)
@@ -235,10 +280,11 @@ class HudController(QObject):
 
     def _on_fetch_finished(self, snap: QuotaSnapshot) -> None:
         self._fetching = False
-        self.hud.set_refreshing(False)
-        self.hud.update_snapshot(snap)
+        self.hud.set_refreshing(False, manual=False)
 
         if snap.ok:
+            self._retry_timer.stop()
+            self.hud.update_snapshot(snap)
             summary_parts = []
             for g in snap.groups:
                 b5 = g.get_bucket("5h")
@@ -250,16 +296,36 @@ class HudController(QObject):
 
             primary = snap.find_primary_group(self.config.primary_group_keyword)
             b5 = primary.get_bucket("5h") if primary else None
+            bw = primary.get_bucket("weekly") if primary else None
             if b5:
-                self.tray.setIcon(_draw_tray_icon(b5.remaining_pct))
+                self.tray.setIcon(_draw_tray_icon(b5.remaining_pct, bw.remaining_pct if bw else None, is_stale=False))
+                wk_line = f"\n周额度剩余: {bw.remaining_pct:.1f}%" if bw else ""
                 self.tray.setToolTip(
                     f"Antigravity {primary.short_name}\n"
                     f"5H 剩余: {b5.remaining_pct:.1f}% (已用 {b5.used_pct:.1f}%)\n"
-                    f"重置: {b5.format_countdown_short()}"
+                    f"重置: {b5.format_countdown_short()}{wk_line}"
                 )
                 self._check_low_alert(b5.remaining_pct)
+            return
+
+        # 失败处理：Stale-While-Revalidate 保鲜容错，不清空已有血条
+        logging.warning("Quota fetch failed (streak=%d): %s", snap.consecutive_failures, snap.error)
+        stale_snap = self.tracker.build_stale_fallback(snap.error)
+        if stale_snap is not None:
+            self.hud.update_snapshot(stale_snap)
+            primary = stale_snap.find_primary_group(self.config.primary_group_keyword)
+            b5 = primary.get_bucket("5h") if primary else None
+            bw = primary.get_bucket("weekly") if primary else None
+            if b5:
+                self.tray.setIcon(_draw_tray_icon(b5.remaining_pct, bw.remaining_pct if bw else None, is_stale=True))
+                self.tray.setToolTip(
+                    f"Antigravity {primary.short_name}（缓存保鲜中）\n"
+                    f"5H 剩余: {b5.remaining_pct:.1f}% · 最近同步异常，后台重试中"
+                )
+            if snap.consecutive_failures <= 2 and not self._retry_timer.isActive():
+                self._retry_timer.start(10_000)
         else:
-            logging.warning("Quota fetch failed: %s", snap.error)
+            self.hud.update_snapshot(snap)
             self.tray.setIcon(_draw_tray_icon(None))
 
     def _check_low_alert(self, remaining_pct: float) -> None:
@@ -287,6 +353,7 @@ class HudController(QObject):
 
     def quit_app(self) -> None:
         self._win_tracker.stop()
+        self._retry_timer.stop()
         self.dock_timer.stop()
         self.tick_timer.stop()
         self.fetch_timer.stop()
