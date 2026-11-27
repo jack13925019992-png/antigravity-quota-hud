@@ -467,7 +467,7 @@ class TopBarHud(QWidget):
 
         # 5H 区块
         self.lbl_5h_tag = QLabel("5H")
-        self.bar_5h = FuelGaugeBar(bar_width=64, bar_height=7, parent=self.pill)
+        self.bar_5h = FuelGaugeBar(bar_width=52, bar_height=7, parent=self.pill)
         self.lbl_5h_val = QLabel("加载中...")
         row.addWidget(self.lbl_5h_tag)
         row.addWidget(self.bar_5h)
@@ -479,7 +479,7 @@ class TopBarHud(QWidget):
 
         # 周限额区块
         self.lbl_wk_tag = QLabel("周")
-        self.bar_wk = FuelGaugeBar(bar_width=44, bar_height=7, parent=self.pill)
+        self.bar_wk = FuelGaugeBar(bar_width=36, bar_height=7, parent=self.pill)
         self.lbl_wk_val = QLabel("--")
         row.addWidget(self.lbl_wk_tag)
         row.addWidget(self.bar_wk)
@@ -677,12 +677,12 @@ class TopBarHud(QWidget):
         hud_h = self.height()
 
         if self.config.only_with_antigravity:
-            if not win or win.is_minimized or (not win.is_foreground and not fg_is_self):
+            # 只要 Antigravity 存在且未最小化：要么前台是它/本 HUD，要么是并排半屏可见状态时融合在它自己的顶栏上
+            is_split_visible = bool(win and not win.is_minimized and win.width <= 1200)
+            if not win or win.is_minimized or (not win.is_foreground and not fg_is_self and not is_split_visible):
                 if self.isVisible():
                     self.hide()
-                if self.detail.isVisible() and not self.config.detail_pinned:
-                    self.detail.hide()
-                elif self.detail.isVisible():
+                if self.detail.isVisible():
                     self.detail.hide()
                 return
 
@@ -691,20 +691,22 @@ class TopBarHud(QWidget):
 
         if self.config.dock_mode == "dock" and win and not win.is_minimized:
             rect = self._to_logical_rect(win)
-            # 避让左右顶栏内置按钮：Win 左 260 / 右 360；macOS 左 120 / 右 280
-            left_pad = 120 if sys.platform == "darwin" else 260
-            right_pad = 280 if sys.platform == "darwin" else 360
+            # 动态避让左右顶栏内置按钮：适配全屏(>=1200)与半屏(如960px)布局
+            if sys.platform == "darwin":
+                left_pad, right_pad = (100, 220) if rect.width() < 1200 else (120, 280)
+            else:
+                left_pad, right_pad = (180, 275) if rect.width() < 1200 else (260, 350)
             safe_left = rect.left() + left_pad
             safe_right = rect.right() - right_pad
 
-            if safe_right - safe_left >= hud_w + 8:
+            if safe_right - safe_left >= hud_w + 6:
                 ideal_x = safe_left + (safe_right - safe_left - hud_w) // 2 + self.config.dock_offset_x
                 target_x = max(safe_left, min(ideal_x, safe_right - hud_w))
                 target_y = rect.top() + 4
             else:
-                # 窗口较窄时退到顶栏上方安全居中
-                target_x = rect.left() + max(8, (rect.width() - hud_w) // 2)
-                target_y = rect.top() + 4
+                # 若极窄窗口，下移到标题栏下方居中偏右避让主内容
+                target_x = rect.left() + max(8, min(rect.width() - hud_w - 16, (rect.width() - hud_w) // 2))
+                target_y = rect.top() + 38
 
             target_x, target_y = self._clamp_to_available_screen(target_x, target_y, hud_w, hud_h)
             log_sig = f"dock:{win.process_name}:{rect.left()},{rect.top()},{rect.width()}x{rect.height()}->hud({target_x},{target_y})"
