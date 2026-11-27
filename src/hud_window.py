@@ -33,6 +33,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QFrame,
+    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
     QMenu,
@@ -47,6 +48,7 @@ from .quota_service import QuotaBucket, QuotaSnapshot
 from .theme import (
     ThemePalette,
     ThemeSampleFilter,
+    build_menu_stylesheet,
     gauge_colors,
     resolve_palette,
     status_dot_color,
@@ -445,7 +447,7 @@ class DetailPopup(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
-        self.setFixedWidth(368)
+        self.setFixedWidth(376)
 
         self._palette: Optional[ThemePalette] = None
         self._last_snapshot: Optional[QuotaSnapshot] = None
@@ -459,11 +461,16 @@ class DetailPopup(QWidget):
         self._fade_anim.valueChanged.connect(self._on_fade_value)
 
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(6, 6, 6, 6)
+        outer.setContentsMargins(10, 8, 10, 14)
         outer.setSpacing(0)
 
         self.container = QFrame(self)
         self.container.setObjectName("detailContainer")
+        self._shadow_fx = QGraphicsDropShadowEffect(self.container)
+        self._shadow_fx.setBlurRadius(22)
+        self._shadow_fx.setOffset(0, 6)
+        self._shadow_fx.setColor(QColor(0, 0, 0, 140))
+        self.container.setGraphicsEffect(self._shadow_fx)
         outer.addWidget(self.container)
 
         layout = QVBoxLayout(self.container)
@@ -474,7 +481,7 @@ class DetailPopup(QWidget):
         header.setSpacing(6)
         self.header_title = QLabel("Antigravity 算力详情")
         self.sync_lbl = QLabel("同步中...")
-        self.pin_btn = QPushButton("📌")
+        self.pin_btn = QPushButton("○")
         self.pin_btn.setToolTip("固定面板（不随失焦自动收起）")
         self.pin_btn.setFixedSize(24, 24)
         self.pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -505,8 +512,8 @@ class DetailPopup(QWidget):
 
         ctrl_row1 = QHBoxLayout()
         ctrl_row1.setSpacing(6)
-        self.dock_btn = QPushButton("🧲 居中磁吸")
-        self.scope_btn = QPushButton("👁 仅随反重力")
+        self.dock_btn = QPushButton("◎ 居中磁吸")
+        self.scope_btn = QPushButton("◐ 仅随反重力")
         self.refresh_btn = QPushButton("↻ 立即刷新")
         for btn in (self.dock_btn, self.scope_btn, self.refresh_btn):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -521,9 +528,9 @@ class DetailPopup(QWidget):
 
         ctrl_row2 = QHBoxLayout()
         ctrl_row2.setSpacing(6)
-        self.theme_btn = QPushButton("🌗 主题: 自动")
-        self.interval_btn = QPushButton("⏱ 60秒")
-        self.autostart_btn = QPushButton("🚀 自启: 关")
+        self.theme_btn = QPushButton("◑ 主题: 自动")
+        self.interval_btn = QPushButton("◷ 60秒")
+        self.autostart_btn = QPushButton("↗ 自启: 关")
         for btn in (self.theme_btn, self.interval_btn, self.autostart_btn):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setFixedHeight(26)
@@ -588,6 +595,7 @@ class DetailPopup(QWidget):
         self._last_config = config
         now_utc = datetime.now(timezone.utc)
 
+        self._shadow_fx.setColor(QColor(0, 0, 0, 145 if palette.is_dark else 58))
         self.container.setStyleSheet(
             f"#detailContainer {{ background: {palette.panel_bg}; border: 1px solid {palette.panel_border}; border-radius: 13px; }}"
         )
@@ -627,20 +635,21 @@ class DetailPopup(QWidget):
                 f"QPushButton:hover {{ background: {palette.btn_hover}; color: {palette.text_primary}; }}"
             )
 
+        self.pin_btn.setText("◉" if config.detail_pinned else "○")
         self.pin_btn.setStyleSheet(_btn_style(config.detail_pinned))
         self.close_btn.setStyleSheet(_btn_style(False))
-        self.dock_btn.setText("🧲 居中磁吸" if config.dock_mode == "dock" else "🪟 自由悬浮")
+        self.dock_btn.setText("◎ 居中磁吸" if config.dock_mode == "dock" else "◇ 自由悬浮")
         self.dock_btn.setStyleSheet(_btn_style(config.dock_mode == "dock"))
-        self.scope_btn.setText("👁 仅随反重力" if config.only_with_antigravity else "📌 全局常驻")
+        self.scope_btn.setText("◐ 仅随反重力" if config.only_with_antigravity else "◈ 全局常驻")
         self.scope_btn.setStyleSheet(_btn_style(config.only_with_antigravity))
         self.refresh_btn.setStyleSheet(_btn_style(False))
 
         theme_names = {"auto": "自动(随软件)", "dark": "深色", "light": "浅色"}
-        self.theme_btn.setText(f"🌗 {theme_names.get(config.theme, '自动')}")
+        self.theme_btn.setText(f"◑ {theme_names.get(config.theme, '自动')}")
         self.theme_btn.setStyleSheet(_btn_style(config.theme == "auto"))
-        self.interval_btn.setText(f"⏱ {config.refresh_seconds}秒")
+        self.interval_btn.setText(f"◷ {config.refresh_seconds}秒")
         self.interval_btn.setStyleSheet(_btn_style(False))
-        self.autostart_btn.setText("🚀 自启: 开" if config.autostart else "🚀 自启: 关")
+        self.autostart_btn.setText("↗ 自启: 开" if config.autostart else "↗ 自启: 关")
         self.autostart_btn.setStyleSheet(_btn_style(config.autostart))
 
         self._clear_groups()
@@ -669,7 +678,7 @@ class DetailPopup(QWidget):
                 title_row.addStretch(1)
 
                 is_primary = primary_grp is not None and g.name == primary_grp.name
-                pin_grp_btn = QPushButton("★ 顶栏主显" if is_primary else "设为顶栏")
+                pin_grp_btn = QPushButton("● 顶栏主显" if is_primary else "设为顶栏")
                 pin_grp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
                 pin_grp_btn.setFixedHeight(20)
                 pin_grp_btn.setStyleSheet(
@@ -1602,6 +1611,10 @@ class TopBarHud(QWidget):
 
     def _show_context_menu(self, pos: QPoint) -> None:
         menu = QMenu(self)
+        menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        menu.setWindowFlag(Qt.WindowType.NoDropShadowWindowHint)
+        menu.setStyleSheet(build_menu_stylesheet(self.palette))
+
         act_refresh = QAction("↻ 立即刷新", self)
         act_refresh.triggered.connect(self.request_manual_refresh.emit)
         menu.addAction(act_refresh)
@@ -1613,26 +1626,26 @@ class TopBarHud(QWidget):
         menu.addSeparator()
 
         act_snap = QAction(
-            "✓ 居中磁吸反重力顶栏" if self.config.dock_mode == "dock" else "🧲 居中磁吸回反重力顶栏",
+            "✓ 居中磁吸反重力顶栏" if self.config.dock_mode == "dock" else "◎ 居中磁吸回反重力顶栏",
             self,
         )
         act_snap.triggered.connect(self.snap_to_dock)
         menu.addAction(act_snap)
 
         act_scope = QAction(
-            "✓ 仅在反重力窗口显示" if self.config.only_with_antigravity else "📌 切换为仅随反重力显示",
+            "✓ 仅在反重力窗口显示" if self.config.only_with_antigravity else "◐ 切换为仅随反重力显示",
             self,
         )
         act_scope.triggered.connect(self.toggle_scope)
         menu.addAction(act_scope)
 
         theme_names = {"auto": "自动跟随反重力", "dark": "固定深色", "light": "固定浅色"}
-        act_theme = QAction(f"🌗 主题: {theme_names.get(self.config.theme, '自动跟随反重力')}", self)
+        act_theme = QAction(f"◑ 主题: {theme_names.get(self.config.theme, '自动跟随反重力')}", self)
         act_theme.triggered.connect(self.cycle_theme)
         menu.addAction(act_theme)
 
         act_auto = QAction(
-            "✓ 开机自启（已开启）" if self.config.autostart else "🚀 开启开机自启",
+            "✓ 开机自启（已开启）" if self.config.autostart else "↗ 开启开机自启",
             self,
         )
         act_auto.triggered.connect(self.toggle_autostart)

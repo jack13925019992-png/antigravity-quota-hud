@@ -363,3 +363,24 @@ def status_dot_color(remaining_pct: float, is_dark: bool = True, stale_warn: boo
     if remaining_pct > 10.0:
         return "#F0BE5E" if is_dark else "#D97706"
     return "#FF453A" if is_dark else "#DC2626"
+
+
+def build_menu_stylesheet(palette: ThemePalette) -> str:
+    """生成 Apple macOS Sequoia 风格圆角弹出菜单样式（消除原生白底直角菜单）"""
+    if palette.is_dark:
+        bg = "#13151B"
+        border = "rgba(255, 255, 255, 36)"
+        hover_bg = "rgba(255, 255, 255, 26)"
+        sep = "rgba(255, 255, 255, 20)"
+    else:
+        bg = "#FCFDFF"
+        border = "rgba(15, 23, 42, 26)"
+        hover_bg = "rgba(15, 23, 42, 16)"
+        sep = "rgba(15, 23, 42, 18)"
+    return (
+        f"QMenu {{ background-color: {bg}; color: {palette.text_primary}; "
+        f"border: 1px solid {border}; border-radius: 10px; padding: 5px; font-size: 12px; }}"
+        f"QMenu::item {{ background-color: transparent; padding: 6px 14px; border-radius: 6px; margin: 1px 0px; }}"
+        f"QMenu::item:selected {{ background-color: {hover_bg}; color: {palette.text_primary}; }}"
+        f"QMenu::separator {{ height: 1px; background: {sep}; margin: 4px 8px; }}"
+    )

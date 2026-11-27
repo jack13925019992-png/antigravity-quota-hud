@@ -48,7 +48,7 @@ jobs:
         run: |
           $ver = (Get-Content VERSION -Raw).Trim()
           $iconArg = if (Test-Path "assets/app_icon.ico") { @("--icon", "assets/app_icon.ico") } else { @() }
-          pyinstaller --noconfirm --clean --windowed --onefile --name "AntigravityQuotaHUD" @iconArg run_hud.py
+          pyinstaller --noconfirm --clean --windowed --onefile --name "AntigravityQuotaHUD" --add-data "assets;assets" @iconArg run_hud.py
           New-Item -ItemType Directory -Force -Path "dist-artifacts" | Out-Null
           Copy-Item "dist/AntigravityQuotaHUD.exe" "dist-artifacts/AntigravityQuotaHUD_v${ver}_Windows_x64_Portable.exe"
           Get-ChildItem "dist-artifacts" | Select-Object Name, Length
@@ -96,7 +96,7 @@ jobs:
           if [ -f "assets/app_icon.icns" ]; then
             ICON_ARG="--icon assets/app_icon.icns"
           fi
-          pyinstaller --noconfirm --clean --windowed --name "AntigravityQuotaHUD" $ICON_ARG --osx-bundle-identifier "com.antigravity.quotahud" run_hud.py
+          pyinstaller --noconfirm --clean --windowed --name "AntigravityQuotaHUD" --add-data "assets:assets" $ICON_ARG --osx-bundle-identifier "com.antigravity.quotahud" run_hud.py
 
           APP_PATH="dist/AntigravityQuotaHUD.app"
           PLIST="$APP_PATH/Contents/Info.plist"

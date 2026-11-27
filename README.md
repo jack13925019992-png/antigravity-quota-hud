@@ -29,10 +29,12 @@
    python -m venv .venv
    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
    ```
-2. 无黑框启动（推荐）：双击 `scripts\start_windows.vbs`，或运行：
-   ```powershell
-   .\.venv\Scripts\pythonw.exe run_hud.py
-   ```
+2. 无黑框启动与精美桌面快捷方式（推荐）：
+   - 一键在桌面创建绑定黑曜石双环立体图标的 `Antigravity Quota HUD` 快捷方式：
+     ```powershell
+     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\create_desktop_shortcut.ps1
+     ```
+   - 或直接运行 `scripts\start_windows.vbs` / `.\.venv\Scripts\pythonw.exe run_hud.py`。
 3. **权限与安全放行提示**：
    - 如使用打包版 `.exe` 首次遇到 Windows SmartScreen 拦截，点击 **“更多信息” → “仍要运行”**；
    - 本程序仅在本机调用官方 `agy.exe` 及读取系统窗口几何位置实现居中磁吸，无任何第三方服务器外联，若杀毒软件拦截请添加信任。
@@ -45,7 +47,13 @@
    chmod +x scripts/start_macos.sh
    ./scripts/start_macos.sh
    ```
-2. **权限放行提示**：
+2. 创建 macOS 原生应用快捷启动器（带双环立体图标且隐藏 Dock 图标）：
+   ```bash
+   chmod +x scripts/create_macos_launcher.sh
+   ./scripts/create_macos_launcher.sh
+   ```
+   生成后可直接从 `~/Applications/Antigravity Quota HUD.app` 启动。
+3. **权限放行提示**：
    - **首次运行未签名 `.app`**：在“系统设置 → 隐私与安全性”中点击 **“仍要打开”**（或右键应用 → 打开）；如提示“已损坏”，在终端执行 `sudo xattr -rd com.apple.quarantine "/Applications/AntigravityQuotaHUD.app"`；
    - **顶栏自动居中磁吸权限**：如 macOS 提示窗口信息读取权限，请在“系统设置 → 隐私与安全性 → 屏幕录制与系统录音”中允许运行终端/本应用（未授权时仍可正常作为自由置顶条使用）。
 

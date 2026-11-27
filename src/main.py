@@ -5,6 +5,7 @@ import logging
 import sys
 import time
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal
@@ -15,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from .config import HudConfig, get_log_path
 from .hud_window import TopBarHud
 from .quota_service import QuotaSnapshot, QuotaTracker
-from .theme import gauge_colors, weekly_gauge_colors
+from .theme import build_menu_stylesheet, gauge_colors, status_dot_color, weekly_gauge_colors
 from .window_dock import NativeWindowTracker
 
 
@@ -51,7 +52,7 @@ def _draw_tray_icon(
     pct_wk: Optional[float] = None,
     is_stale: bool = False,
 ) -> QIcon:
-    """高分屏 Apple Watch 风格单色双环托盘图标（外环 5H 液态霜白，内环 Weekly 哑光钛银）"""
+    """高分屏 Apple Watch 风格单色双环托盘图标（外环 5H 液态霜白，内环 Weekly 哑光钛银，中心在线绿点）"""
     size = 128
     pix = QPixmap(size, size)
     pix.fill(Qt.GlobalColor.transparent)
@@ -62,7 +63,7 @@ def _draw_tray_icon(
 
     bg = QColor("#0B0C0E")
     painter.setBrush(bg)
-    painter.setPen(QColor(255, 255, 255, 34))
+    painter.setPen(QColor(255, 255, 255, 36))
     painter.drawRoundedRect(8, 8, 112, 112, 32, 32)
 
     p5 = 100.0 if pct_5h is None else max(0.0, min(100.0, float(pct_5h)))
@@ -98,8 +99,32 @@ def _draw_tray_icon(
     span_inner = int(round(-(pw / 100.0) * 360 * 16))
     painter.drawArc(41, 41, 46, 46, 90 * 16, span_inner)
 
+    # 中心在线生命力微点
+    dot_hex = "#8A93A2" if pct_5h is None else status_dot_color(p5, is_dark=True, stale_warn=is_stale)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor(dot_hex))
+    painter.drawEllipse(58, 58, 12, 12)
+
     painter.end()
     return QIcon(pix)
+
+
+def _load_app_icon() -> QIcon:
+    """加载应用主图标（优先磁盘/打包内嵌的多尺寸图标，兜底自绘高分屏双环图标）"""
+    roots: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        roots.append(Path(meipass))
+    roots.append(Path(__file__).resolve().parent.parent)
+
+    for root in roots:
+        for rel in ("assets/app_icon.ico", "assets/app_icon.png"):
+            candidate = root / rel
+            if candidate.is_file():
+                ic = QIcon(str(candidate))
+                if not ic.isNull():
+                    return ic
+    return _draw_tray_icon(78.0, 88.0, is_stale=False)
 
 
 class HudController(QObject):
@@ -124,17 +149,21 @@ class HudController(QObject):
         self.hud.target_window_changed.connect(self._win_tracker.set_target_hwnd)
         self.hud.window_motion_detected.connect(self._boost_tracking_rate)
 
-        # 系统托盘
+        # 系统托盘（单色符号 + Apple Sequoia 圆角暗色菜单）
         self.tray = QSystemTrayIcon(_draw_tray_icon(None), self)
         self.tray.setToolTip("Antigravity Quota HUD")
         self._tray_menu = QMenu()
-        self._act_show = QAction("展开/收起详表", self)
+        self._tray_menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self._tray_menu.setWindowFlag(Qt.WindowType.NoDropShadowWindowHint)
+        self._tray_menu.setStyleSheet(build_menu_stylesheet(self.hud.palette))
+
+        self._act_show = QAction("▾ 展开/收起详表", self)
         self._act_show.triggered.connect(self.hud.toggle_detail)
         self._act_refresh = QAction("↻ 立即刷新算力", self)
         self._act_refresh.triggered.connect(lambda: self.trigger_fetch(manual=True))
-        self._act_snap = QAction("🧲 居中磁吸回反重力顶栏", self)
+        self._act_snap = QAction("◎ 居中磁吸回反重力顶栏", self)
         self._act_snap.triggered.connect(self.hud.snap_to_dock)
-        self._act_scope = QAction("👁 切换仅随反重力 / 全局常驻", self)
+        self._act_scope = QAction("◐ 切换仅随反重力 / 全局常驻", self)
         self._act_scope.triggered.connect(self.hud.toggle_scope)
         self._act_quit = QAction("退出", self)
         self._act_quit.triggered.connect(self.quit_app)
@@ -155,33 +184,31 @@ class HudController(QObject):
         self._hidden_poll_ms = 260 if self._has_native_hook else 160
         self._boost_poll_ms = 16 if sys.platform == "win32" else 24
 
-        # 自适应保底追踪定时器（静止低功耗，隐藏再降频，拖拽/缩放自动拉升到高刷紧跟）
         self.dock_timer = QTimer(self)
         self.dock_timer.setInterval(self._idle_poll_ms)
         self.dock_timer.timeout.connect(self._on_dock_timer)
         self.dock_timer.start()
 
-        # 前端倒计时重绘定时器（每 10 秒刷新一次，隐藏态自动跳过节省 CPU）
         self.tick_timer = QTimer(self)
         self.tick_timer.setInterval(10_000)
         self.tick_timer.timeout.connect(self._on_tick_timer)
         self.tick_timer.start()
 
-        # 后台数据刷新定时器
         self.fetch_timer = QTimer(self)
         self.fetch_timer.timeout.connect(self._on_fetch_timer)
         self.fetch_timer.start(self.config.refresh_seconds * 1000)
 
-        # 网络瞬断静默重试定时器（单次触发，避免偶发 EOF 闪红惊扰）
         self._retry_timer = QTimer(self)
         self._retry_timer.setSingleShot(True)
         self._retry_timer.timeout.connect(lambda: self.trigger_fetch(manual=False))
 
         self.app.aboutToQuit.connect(self._win_tracker.stop)
 
-        # 首次展示并立刻拉取一次实时数据
         self.hud.update_dock_position(fast=False)
         QTimer.singleShot(200, lambda: self.trigger_fetch(manual=False))
+
+    def _sync_tray_menu_theme(self) -> None:
+        self._tray_menu.setStyleSheet(build_menu_stylesheet(self.hud.palette))
 
     def _boost_tracking_rate(self, duration_sec: float = 1.6) -> None:
         self._boost_until_ts = max(self._boost_until_ts, time.monotonic() + duration_sec)
@@ -202,10 +229,12 @@ class HudController(QObject):
             self.dock_timer.setInterval(desired)
 
         self.hud.update_dock_position(fast=in_boost)
+        self._sync_tray_menu_theme()
 
     def _on_tick_timer(self) -> None:
         if self.hud.isVisible() or self.hud.detail.isVisible():
             self.hud.render_now()
+            self._sync_tray_menu_theme()
 
     def _on_native_window_event(self, kind: str, _hwnd: int) -> None:
         if kind == "movesize_start":
@@ -281,6 +310,7 @@ class HudController(QObject):
     def _on_fetch_finished(self, snap: QuotaSnapshot) -> None:
         self._fetching = False
         self.hud.set_refreshing(False, manual=False)
+        self._sync_tray_menu_theme()
 
         if snap.ok:
             self._retry_timer.stop()
@@ -308,7 +338,6 @@ class HudController(QObject):
                 self._check_low_alert(b5.remaining_pct)
             return
 
-        # 失败处理：Stale-While-Revalidate 保鲜容错，不清空已有血条
         logging.warning("Quota fetch failed (streak=%d): %s", snap.consecutive_failures, snap.error)
         stale_snap = self.tracker.build_stale_fallback(snap.error)
         if stale_snap is not None:
@@ -379,6 +408,7 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     app.setApplicationName("Antigravity Quota HUD")
+    app.setWindowIcon(_load_app_icon())
 
     if _is_already_running():
         logging.info("Another instance is already running, exiting.")
