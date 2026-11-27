@@ -1,0 +1,25 @@
+# Python / Bytecode
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Virtual Environments
+.venv/
+venv/
+env/
+
+# PyInstaller / Build Artifacts
+build/
+dist/
+dist-artifacts/
+release-assets/
+*.spec
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

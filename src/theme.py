@@ -1,4 +1,4 @@
-"""跨平台主题检测、双轨光学色彩解耦与防闪白采样滤波（自动跟随 Antigravity 深浅色表面）"""
+"""跨平台主题检测、Apple Titanium Monochrome 双光阶色彩体系与防闪白采样滤波"""
 from __future__ import annotations
 
 import json
@@ -61,14 +61,14 @@ DARK_PALETTE = ThemePalette(
     text_secondary="#B8BFC9",
     text_muted="#8A93A2",
     divider="rgba(255, 255, 255, 22)",
-    track_bg="rgba(255, 255, 255, 24)",
+    track_bg="rgba(255, 255, 255, 26)",
     track_tick="rgba(255, 255, 255, 42)",
     btn_bg="rgba(255, 255, 255, 14)",
     btn_hover="rgba(255, 255, 255, 28)",
-    btn_active_bg="rgba(59, 130, 246, 56)",
-    btn_active_text="#93C5FD",
-    delta_down="#FB923C",
-    delta_up="#34D399",
+    btn_active_bg="rgba(255, 255, 255, 38)",
+    btn_active_text="#FFFFFF",
+    delta_down="#E5B567",
+    delta_up="#30D158",
 )
 
 LIGHT_PALETTE = ThemePalette(
@@ -92,9 +92,9 @@ LIGHT_PALETTE = ThemePalette(
     track_tick="rgba(15, 23, 42, 36)",
     btn_bg="rgba(15, 23, 42, 9)",
     btn_hover="rgba(15, 23, 42, 20)",
-    btn_active_bg="rgba(37, 99, 235, 30)",
-    btn_active_text="#1D4ED8",
-    delta_down="#EA580C",
+    btn_active_bg="rgba(15, 23, 42, 22)",
+    btn_active_text="#0F172A",
+    delta_down="#B45309",
     delta_up="#059669",
 )
 
@@ -257,14 +257,14 @@ def _build_dark_from_host(host_hex: str) -> ThemePalette:
         text_secondary="#B8BFC9",
         text_muted="#8A93A2",
         divider="rgba(255, 255, 255, 22)",
-        track_bg="rgba(255, 255, 255, 24)",
+        track_bg="rgba(255, 255, 255, 26)",
         track_tick="rgba(255, 255, 255, 42)",
         btn_bg="rgba(255, 255, 255, 14)",
         btn_hover="rgba(255, 255, 255, 28)",
-        btn_active_bg="rgba(59, 130, 246, 56)",
-        btn_active_text="#93C5FD",
-        delta_down="#FB923C",
-        delta_up="#34D399",
+        btn_active_bg="rgba(255, 255, 255, 38)",
+        btn_active_text="#FFFFFF",
+        delta_down="#E5B567",
+        delta_up="#30D158",
     )
 
 
@@ -293,9 +293,9 @@ def _build_light_from_host(host_hex: str) -> ThemePalette:
         track_tick="rgba(15, 23, 42, 36)",
         btn_bg="rgba(15, 23, 42, 9)",
         btn_hover="rgba(15, 23, 42, 20)",
-        btn_active_bg="rgba(37, 99, 235, 30)",
-        btn_active_text="#1D4ED8",
-        delta_down="#EA580C",
+        btn_active_bg="rgba(15, 23, 42, 22)",
+        btn_active_text="#0F172A",
+        delta_down="#B45309",
         delta_up="#059669",
     )
 
@@ -320,21 +320,46 @@ def resolve_palette(theme_setting: str, sampled_hex: Optional[str] = None) -> Th
     return DARK_PALETTE if detect_system_dark() else LIGHT_PALETTE
 
 
-def gauge_colors(remaining_pct: float) -> tuple[str, str, str]:
-    """5H 主轨语义色 (起点色, 终点色, 文字强调色) — 剩余越多越清透，消耗越多越暖红"""
-    if remaining_pct >= 50.0:
-        return ("#10B981", "#34D399", "#10B981")
-    if remaining_pct >= 20.0:
-        return ("#F59E0B", "#FBBF24", "#F59E0B")
-    return ("#EF4444", "#F87171", "#EF4444")
+def gauge_colors(remaining_pct: float, is_dark: bool = True) -> tuple[str, str, str]:
+    """5H 主轨单色光阶：(起点色, 终点色, 文字强调色)
+    - >20%（日常态）：纯净液态霜白 / 浅色模式石墨碳黑，彻底融入黑曜石硬件质感
+    - 10%~20%（Apple 低电量阈值）：低饱和香槟钛金
+    - <=10%（告急）：Apple System Red
+    """
+    if remaining_pct > 20.0:
+        if is_dark:
+            return ("#D4D8E0", "#FFFFFF", "#F3F4F6")
+        return ("#27272A", "#09090B", "#0F172A")
+    if remaining_pct > 10.0:
+        if is_dark:
+            return ("#D49B35", "#F6CA70", "#F0BE5E")
+        return ("#B45309", "#D97706", "#B45309")
+    if is_dark:
+        return ("#E5484D", "#FF6961", "#FF6961")
+    return ("#DC2626", "#EF4444", "#DC2626")
 
 
 def weekly_gauge_colors(remaining_pct: float, is_dark: bool = True) -> tuple[str, str, str]:
-    """Weekly 副轨光学分层色：平时采用沉稳冷调星光蓝托底（与 5H 解耦不撞色），低于 25% 才唤醒预警色"""
-    if remaining_pct < 15.0:
-        return ("#DC2626", "#F87171", "#EF4444")
-    if remaining_pct < 25.0:
-        return ("#D97706", "#FBBF24", "#F59E0B")
+    """Weekly 副轨单色光阶：日常态使用同色系哑光钛银灰托底（与主轨霜白形成高级明度阶），<=20% 才触发提醒"""
+    if remaining_pct <= 10.0:
+        if is_dark:
+            return ("#E5484D", "#FF6961", "#FF6961")
+        return ("#DC2626", "#EF4444", "#DC2626")
+    if remaining_pct <= 20.0:
+        if is_dark:
+            return ("#D49B35", "#F6CA70", "#F0BE5E")
+        return ("#B45309", "#D97706", "#B45309")
     if is_dark:
-        return ("#5B84B8", "#93B8E8", "#93C5FD")
-    return ("#64748B", "#3B82F6", "#2563EB")
+        return ("#5C616B", "#8E95A2", "#B8BFC9")
+    return ("#94A3B8", "#64748B", "#475569")
+
+
+def status_dot_color(remaining_pct: float, is_dark: bool = True, stale_warn: bool = False) -> str:
+    """左侧 5.5px 微型状态指示点（克制点睛：在线翡翠绿 / <=20% 香槟金 / <=10% 苹果红）"""
+    if stale_warn:
+        return "#D49B35" if is_dark else "#B45309"
+    if remaining_pct > 20.0:
+        return "#30D158" if is_dark else "#16A34A"
+    if remaining_pct > 10.0:
+        return "#F0BE5E" if is_dark else "#D97706"
+    return "#FF453A" if is_dark else "#DC2626"

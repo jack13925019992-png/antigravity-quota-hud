@@ -51,7 +51,7 @@ def _draw_tray_icon(
     pct_wk: Optional[float] = None,
     is_stale: bool = False,
 ) -> QIcon:
-    """高分屏 Apple Watch 风格双环托盘图标（外环 5H 实时额度，内环 Weekly 周额度）"""
+    """高分屏 Apple Watch 风格单色双环托盘图标（外环 5H 液态霜白，内环 Weekly 哑光钛银）"""
     size = 128
     pix = QPixmap(size, size)
     pix.fill(Qt.GlobalColor.transparent)
@@ -60,20 +60,20 @@ def _draw_tray_icon(
     if is_stale:
         painter.setOpacity(0.78)
 
-    bg = QColor("#111827")
+    bg = QColor("#0B0C0E")
     painter.setBrush(bg)
-    painter.setPen(QColor(255, 255, 255, 38))
+    painter.setPen(QColor(255, 255, 255, 34))
     painter.drawRoundedRect(8, 8, 112, 112, 32, 32)
 
     p5 = 100.0 if pct_5h is None else max(0.0, min(100.0, float(pct_5h)))
-    c5_start, _, _ = gauge_colors(p5)
-    outer_col = QColor("#9CA3AF") if pct_5h is None else QColor(c5_start)
+    _, c5_end, _ = gauge_colors(p5, is_dark=True)
+    outer_col = QColor("#9CA3AF") if pct_5h is None else QColor(c5_end)
 
     pen = painter.pen()
     pen.setCapStyle(Qt.PenCapStyle.RoundCap)
 
     # 外环（5H）
-    pen.setColor(QColor(255, 255, 255, 32))
+    pen.setColor(QColor(255, 255, 255, 30))
     pen.setWidth(11)
     painter.setPen(pen)
     painter.drawArc(22, 22, 84, 84, 0, 360 * 16)
@@ -85,10 +85,10 @@ def _draw_tray_icon(
 
     # 内环（Weekly）
     pw = p5 if pct_wk is None else max(0.0, min(100.0, float(pct_wk)))
-    cw_start, _, _ = weekly_gauge_colors(pw, is_dark=True)
-    inner_col = QColor("#64748B") if pct_wk is None else QColor(cw_start)
+    _, cw_end, _ = weekly_gauge_colors(pw, is_dark=True)
+    inner_col = QColor("#6E737D") if pct_wk is None else QColor(cw_end)
 
-    pen.setColor(QColor(255, 255, 255, 24))
+    pen.setColor(QColor(255, 255, 255, 22))
     pen.setWidth(9)
     painter.setPen(pen)
     painter.drawArc(41, 41, 46, 46, 0, 360 * 16)

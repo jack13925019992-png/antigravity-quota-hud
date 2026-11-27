@@ -133,14 +133,18 @@ def verify_twin_track_symmetry_and_decoupling() -> None:
     assert base_l["bottom_y"] <= HUD_HEIGHT - 2.0, f"基准双轨底边距不足: {base_l}"
     assert full_l["bottom_y"] <= HUD_FULL_HEIGHT - 2.0, f"全窗双轨底边距不足: {full_l}"
 
-    c5 = gauge_colors(80.0)
-    cw = weekly_gauge_colors(80.0, is_dark=True)
-    assert c5[0] != cw[0], "5H 与 Weekly 充足态颜色应解耦"
+    c5 = gauge_colors(45.0, is_dark=True)
+    cw = weekly_gauge_colors(85.0, is_dark=True)
+    c5_warn = gauge_colors(18.0, is_dark=True)
+    c5_crit = gauge_colors(8.0, is_dark=True)
+    assert c5[1] == "#FFFFFF" and cw[1] == "#8E95A2", f"单色光阶色彩异常: 5H={c5}, Weekly={cw}"
+    assert relative_luminance(c5[1]) > relative_luminance(cw[1]) * 2.0, "双轨光阶亮度分离不足"
+    assert c5_warn[2] == "#F0BE5E" and c5_crit[2] == "#FF6961", "20%/10% 预警梯阶异常"
     print(
-        f"[PASS] Invariant-4 等宽双生光纤轨与色彩分层: "
+        f"[PASS] Invariant-4 等宽双生光纤轨与单色光阶: "
         f"基准轨高={base_l['track_h']}px(间距={base_l['track_gap']}px), "
         f"全窗轨高={full_l['track_h']}px(间距={full_l['track_gap']}px), "
-        f"5H={c5[0]} vs Weekly={cw[0]}"
+        f"5H霜白={c5[1]} vs Weekly钛银={cw[1]}"
     )
 
 

@@ -1,4 +1,4 @@
-name: Build Cross-Platform Antigravity Quota HUD
+name: Build & Release Cross-Platform Antigravity Quota HUD
 
 on:
   push:
@@ -7,18 +7,18 @@ on:
   pull_request:
   workflow_dispatch:
 
-jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            platform_name: windows-x64
-          - os: macos-latest
-            platform_name: macos-universal
+permissions:
+  contents: write
 
-    runs-on: ${{ matrix.os }}
+concurrency:
+  group: build-release-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    name: Build Windows x64 (.exe)
+    runs-on: windows-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -38,21 +38,171 @@ jobs:
         run: |
           python -m unittest discover -s tests -v
 
-      - name: Package Windows executable
-        if: runner.os == 'Windows'
+      - name: Generate app icon
         run: |
-          pyinstaller --noconfirm --windowed --onefile --name AntigravityQuotaHUD run_hud.py
+          $env:QT_QPA_PLATFORM = "offscreen"
+          python scripts/generate_icons.py
 
-      - name: Package macOS app bundle
-        if: runner.os == 'macOS'
+      - name: Package Windows standalone executable
+        shell: pwsh
         run: |
-          pyinstaller --noconfirm --windowed --name AntigravityQuotaHUD run_hud.py
-          ditto -c -k --sequesterRsrc --keepParent dist/AntigravityQuotaHUD.app dist/AntigravityQuotaHUD-macos.zip
+          $ver = (Get-Content VERSION -Raw).Trim()
+          $iconArg = if (Test-Path "assets/app_icon.ico") { @("--icon", "assets/app_icon.ico") } else { @() }
+          pyinstaller --noconfirm --clean --windowed --onefile --name "AntigravityQuotaHUD" @iconArg run_hud.py
+          New-Item -ItemType Directory -Force -Path "dist-artifacts" | Out-Null
+          Copy-Item "dist/AntigravityQuotaHUD.exe" "dist-artifacts/AntigravityQuotaHUD_v${ver}_Windows_x64_Portable.exe"
+          Get-ChildItem "dist-artifacts" | Select-Object Name, Length
 
-      - name: Upload build artifacts
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: AntigravityQuotaHUD-${{ matrix.platform_name }}
+          name: AntigravityQuotaHUD-windows-x64
+          path: dist-artifacts/*.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: Build macOS (.dmg & .zip)
+    runs-on: macos-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          pip3 install -r requirements.txt pyinstaller
+
+      - name: Run unit tests
+        run: |
+          python3 -m unittest discover -s tests -v
+
+      - name: Generate app icon
+        run: |
+          QT_QPA_PLATFORM=offscreen python3 scripts/generate_icons.py
+
+      - name: Package macOS app bundle & DMG
+        run: |
+          set -euo pipefail
+          VER=$(tr -d '[:space:]' < VERSION)
+          ICON_ARG=""
+          if [ -f "assets/app_icon.icns" ]; then
+            ICON_ARG="--icon assets/app_icon.icns"
+          fi
+          pyinstaller --noconfirm --clean --windowed --name "AntigravityQuotaHUD" $ICON_ARG --osx-bundle-identifier "com.antigravity.quotahud" run_hud.py
+
+          APP_PATH="dist/AntigravityQuotaHUD.app"
+          PLIST="$APP_PATH/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :LSUIElement bool true" "$PLIST" || /usr/libexec/PlistBuddy -c "Set :LSUIElement true" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $VER" "$PLIST" || /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VER" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$PLIST" || /usr/libexec/PlistBuddy -c "Set :NSHighResolutionCapable true" "$PLIST"
+          codesign --force --deep --sign - "$APP_PATH" || true
+
+          mkdir -p dist-artifacts dmg-stage
+          cp -R "$APP_PATH" dmg-stage/
+          ln -s /Applications dmg-stage/Applications
+          hdiutil create -volname "AntigravityQuotaHUD" -srcfolder dmg-stage -ov -format UDZO "dist-artifacts/AntigravityQuotaHUD_v${VER}_macOS.dmg"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "dist-artifacts/AntigravityQuotaHUD_v${VER}_macOS.zip"
+          ls -lh dist-artifacts/
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: AntigravityQuotaHUD-macos
           path: |
-            dist/AntigravityQuotaHUD.exe
-            dist/AntigravityQuotaHUD-macos.zip
+            dist-artifacts/*.dmg
+            dist-artifacts/*.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish Dual-Platform GitHub Release
+    needs: [ build-windows, build-macos ]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Compute checksums & metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER=$(tr -d '[:space:]' < VERSION)
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+          else
+            TAG_NAME="v${VER}"
+          fi
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "release_title=Antigravity Quota HUD ${TAG_NAME} (Windows & macOS)" >> "$GITHUB_OUTPUT"
+
+          ls -lh release-assets/
+          compgen -G "release-assets/*.exe" > /dev/null
+          compgen -G "release-assets/*.dmg" > /dev/null
+
+          {
+            echo "checksums<<EOF"
+            cd release-assets
+            for f in *.exe *.dmg *.zip; do
+              [ -e "$f" ] || continue
+              sum=$(sha256sum "$f" | awk '{print $1}')
+              size=$(du -h "$f" | awk '{print $1}')
+              echo "| \`$f\` | $size | \`$sum\` |"
+            done
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: ${{ steps.meta.outputs.tag_name }}
+          name: ${{ steps.meta.outputs.release_title }}
+          prerelease: false
+          make_latest: "true"
+          overwrite_files: true
+          files: |
+            release-assets/*.exe
+            release-assets/*.dmg
+            release-assets/*.zip
+          body: |
+            ### 💊 Antigravity Quota HUD 双端发行版下载（Windows & macOS）
+
+            #### 一、直接下载
+            - **💻 Windows（免安装单文件绿色版）**：下载 `AntigravityQuotaHUD_*_Windows_x64_Portable.exe`，双击即用。
+            - **🍎 macOS（桌面安装包）**：下载 `AntigravityQuotaHUD_*_macOS.dmg`（或 `.zip`），拖入 **Applications（应用程序）** 文件夹即可。
+
+            #### 二、核心特性
+            - **全窗口居中磁吸**：自动锁定 Antigravity / Antigravity IDE 主窗口顶栏正中央，拖动/全屏/半屏零延迟紧跟，全窗自动等比微放大至 `276×32`。
+            - **Apple Titanium Monochrome 质感**：深黑黑曜石 × 液态霜白（5H）× 哑光钛银（Weekly）等宽双生光纤轨，仅在 `≤20%` / `≤10%` 唤醒香槟金 / 苹果红预警色。
+            - **零算力消耗 & 静默保鲜容错**：直连官方 `agy -p "/usage" --output-format json`，网络抖动自动保鲜重试；支持 Apple Popover 展开面板、双环系统托盘与双端开机自启。
+
+            #### 三、文件校验 (SHA-256)
+            | 文件名 | 大小 | SHA-256 校验值 |
+            | :--- | :--- | :--- |
+            ${{ steps.meta.outputs.checksums }}
+
+            ---
+
+            #### 四、首次运行系统放行提示
+            - **💻 Windows SmartScreen**：若提示“Windows 已保护你的电脑”，点击 **【更多信息】 → 【仍要运行】** 即可。
+            - **🍎 macOS Gatekeeper & 顶栏吸附权限**：
+              1. 首次打开若拦截，前往 **【系统设置】→【隐私与安全性】** 点击 **【仍要打开】**（如提示损坏，终端执行 `sudo xattr -rd com.apple.quarantine "/Applications/AntigravityQuotaHUD.app"`）；
+              2. 如需顶栏自动居中磁吸，在 **【系统设置】→【隐私与安全性】→【屏幕录制与系统录音】** 中允许 `AntigravityQuotaHUD`。

@@ -16,7 +16,13 @@ from src.hud_window import (
     compute_magnetic_drag_preview,
     compute_twin_track_layout,
 )
-from src.theme import ThemeSampleFilter, gauge_colors, weekly_gauge_colors
+from src.theme import (
+    ThemeSampleFilter,
+    gauge_colors,
+    relative_luminance,
+    status_dot_color,
+    weekly_gauge_colors,
+)
 from src.window_dock import classify_window_expansion, is_topbar_occluded_by_rects
 
 
@@ -150,14 +156,24 @@ class MagneticDockAndScalingTest(unittest.TestCase):
         self.assertGreater(full_layout["track_h"], base_layout["track_h"])
         self.assertLess(full_layout["bottom_y"], HUD_FULL_HEIGHT - 2.0)
 
-        # 色彩光学分层：充足态 Weekly 为冷调星光蓝，与 5H 翡翠绿解耦；<25% 才转预警色
-        c5_ok = gauge_colors(85.0)
-        cw_ok = weekly_gauge_colors(85.0, is_dark=True)
-        self.assertNotEqual(c5_ok[0], cw_ok[0])
-        cw_warn = weekly_gauge_colors(20.0, is_dark=True)
-        self.assertEqual(cw_warn[2], "#F59E0B")
-        cw_crit = weekly_gauge_colors(10.0, is_dark=True)
-        self.assertEqual(cw_crit[2], "#EF4444")
+        # Apple Titanium Monochrome 双光阶：36.2% / 85% 日常态 5H 为液态霜白，Weekly 为哑光钛银，彻底无黄无蓝
+        c5_day = gauge_colors(36.2, is_dark=True)
+        cw_day = weekly_gauge_colors(85.0, is_dark=True)
+        self.assertEqual(c5_day[1], "#FFFFFF")
+        self.assertEqual(cw_day[1], "#8E95A2")
+        self.assertGreater(relative_luminance(c5_day[1]), relative_luminance(cw_day[1]) * 2.0)
+
+        # 浅色模式为石墨碳黑 vs 中性铅灰
+        c5_light = gauge_colors(36.2, is_dark=False)
+        cw_light = weekly_gauge_colors(85.0, is_dark=False)
+        self.assertLess(relative_luminance(c5_light[1]), relative_luminance(cw_light[1]))
+
+        # 仅 <=20% 触发香槟钛金，<=10% 触发苹果红；在线状态点在日常态为苹果翡翠绿
+        self.assertEqual(gauge_colors(15.0, is_dark=True)[2], "#F0BE5E")
+        self.assertEqual(gauge_colors(8.0, is_dark=True)[2], "#FF6961")
+        self.assertEqual(weekly_gauge_colors(18.0, is_dark=True)[2], "#F0BE5E")
+        self.assertEqual(weekly_gauge_colors(9.0, is_dark=True)[2], "#FF6961")
+        self.assertEqual(status_dot_color(36.2, is_dark=True), "#30D158")
 
     def test_theme_sample_anti_flash_filter(self) -> None:
         flt = ThemeSampleFilter(confirm_frames=2)

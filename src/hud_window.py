@@ -49,6 +49,7 @@ from .theme import (
     ThemeSampleFilter,
     gauge_colors,
     resolve_palette,
+    status_dot_color,
     weekly_gauge_colors,
 )
 from .window_dock import (
@@ -328,7 +329,7 @@ class FuelGaugeBar(QWidget):
         if self._bar_kind == "weekly":
             c_start, c_end, _ = weekly_gauge_colors(pct, is_dark=is_dark)
         else:
-            c_start, c_end, _ = gauge_colors(pct)
+            c_start, c_end, _ = gauge_colors(pct, is_dark=is_dark)
 
         _draw_fluid_track(painter, 0.0, y, w, h, pct, c_start, c_end, track_color, is_dark)
 
@@ -389,7 +390,7 @@ class BucketRowWidget(QFrame):
         if win_low == "weekly":
             _, _, accent = weekly_gauge_colors(bucket.remaining_pct, is_dark=palette.is_dark)
         else:
-            _, _, accent = gauge_colors(bucket.remaining_pct)
+            _, _, accent = gauge_colors(bucket.remaining_pct, is_dark=palette.is_dark)
 
         self.pct_lbl.setText(f"剩 {bucket.remaining_pct:.1f}%")
         self.used_lbl.setText(f"已用 {bucket.used_pct:.1f}%")
@@ -606,10 +607,11 @@ class DetailPopup(QWidget):
         if snapshot and snapshot.ok and snapshot.stale:
             hhmm = snapshot.fetched_at.astimezone().strftime("%H:%M")
             self.stale_banner.setText(f"网络波动 · 当前展示 {hhmm} 缓存数据（可点下方立即刷新重试）")
-            banner_bg = "rgba(245, 158, 11, 24)" if palette.is_dark else "rgba(245, 158, 11, 28)"
-            banner_fg = "#FBBF24" if palette.is_dark else "#B45309"
+            banner_bg = "rgba(240, 190, 94, 20)" if palette.is_dark else "rgba(180, 83, 9, 18)"
+            banner_fg = "#F0BE5E" if palette.is_dark else "#B45309"
+            banner_bd = "rgba(240, 190, 94, 52)" if palette.is_dark else "rgba(180, 83, 9, 48)"
             self.stale_banner.setStyleSheet(
-                f"background: {banner_bg}; color: {banner_fg}; border: 1px solid rgba(245, 158, 11, 56); "
+                f"background: {banner_bg}; color: {banner_fg}; border: 1px solid {banner_bd}; "
                 f"border-radius: 7px; font-size: 10.5px; padding: 5px 8px;"
             )
             self.stale_banner.show()
@@ -1005,15 +1007,15 @@ class TopBarHud(QWidget):
                 QPoint(int(round(w - radius)), 1),
             )
 
-        # 磁吸力场与吸附到位微光边缘
+        # 磁吸力场与吸附到位银白微光边缘（克制纯白/石墨同色系，拒绝蓝光刺眼）
         glow = max(self._snap_glow, self._magnet_pull * 0.85)
         if glow > 0.02:
             if p.is_dark:
-                rim_col = QColor(147, 197, 253, int(round(125 * glow)))
-                beacon_col = QColor(191, 219, 254, int(round(165 * glow)))
+                rim_col = QColor(255, 255, 255, int(round(125 * glow)))
+                beacon_col = QColor(255, 255, 255, int(round(205 * glow)))
             else:
-                rim_col = QColor(37, 99, 235, int(round(115 * glow)))
-                beacon_col = QColor(59, 130, 246, int(round(150 * glow)))
+                rim_col = QColor(15, 23, 42, int(round(105 * glow)))
+                beacon_col = QColor(15, 23, 42, int(round(165 * glow)))
             painter.setPen(QPen(rim_col, 1.25))
             painter.drawPath(pill_path)
 
@@ -1053,8 +1055,12 @@ class TopBarHud(QWidget):
                 grp_tag = "C/G " if "claude" in primary.short_name.lower() else f"{primary.short_name[:4]} "
 
             if b5:
-                _, _, accent5 = gauge_colors(b5.remaining_pct)
-                dot_color = QColor("#D97706") if (snap.stale and snap.consecutive_failures >= 3) else QColor(accent5)
+                dot_hex = status_dot_color(
+                    b5.remaining_pct,
+                    is_dark=p.is_dark,
+                    stale_warn=(snap.stale and snap.consecutive_failures >= 3),
+                )
+                dot_color = QColor(dot_hex)
                 cd5 = b5.format_countdown_short(now_utc)
                 prefix_text = f"{grp_tag}5H "
                 value_text = f"{b5.remaining_pct:.1f}%"
@@ -1066,10 +1072,10 @@ class TopBarHud(QWidget):
                     right_color = QColor(p.delta_down if d_kind == "down" else p.delta_up)
                 elif self._hovered and snap.stale:
                     right_text = "缓存"
-                    right_color = QColor("#F59E0B" if p.is_dark else "#D97706")
+                    right_color = QColor("#F0BE5E" if p.is_dark else "#B45309")
                 elif bw:
                     right_text = f"周 {bw.remaining_pct:.1f}%"
-                    if bw.remaining_pct < 25.0:
+                    if bw.remaining_pct <= 20.0:
                         _, _, wk_accent = weekly_gauge_colors(bw.remaining_pct, is_dark=p.is_dark)
                         right_color = QColor(wk_accent)
                 elif d_txt:
@@ -1169,11 +1175,11 @@ class TopBarHud(QWidget):
                 suf_draw,
             )
 
-        # 第二层：等宽双生光纤轨（5H 高明度语义光带 + Weekly 沉稳冷调星光蓝底座，无任何碎刻度噪点）
+        # 第二层：Apple Titanium Monochrome 等宽双生光纤轨（液态霜白 5H + 哑光钛银 Weekly）
         track_col = _parse_rgba(p.track_bg)
         track_h = layout["track_h"]
 
-        c5_start, c5_end, _ = gauge_colors(pct_5h)
+        c5_start, c5_end, _ = gauge_colors(pct_5h, is_dark=p.is_dark)
         _draw_fluid_track(
             painter,
             pad_x,
