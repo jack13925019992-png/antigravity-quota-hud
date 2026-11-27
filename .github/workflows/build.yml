@@ -62,7 +62,8 @@ jobs:
 
   build-macos:
     name: Build macOS (.dmg & .zip)
-    runs-on: macos-latest
+    # 选用 macos-15-intel 标准池，规避 macos-latest(arm64) 免费节点长期排队阻塞
+    runs-on: macos-15-intel
     timeout-minutes: 25
 
     steps:
