@@ -38,11 +38,19 @@ def verify_color_homogeneity_and_contrast() -> None:
     assert host_hex is not None, "未能从宿主 app_storage.json 读取到 hubSurfaceBackgroundColor"
     host_lum = relative_luminance(host_hex)
 
-    dark_pal = resolve_palette("auto", host_hex)
+    host_pal = resolve_palette("auto", host_hex)
+    host_cr = contrast_ratio(host_pal.text_primary, host_pal.pill_bg_hex)
+    expected_host_dark = host_lum < 0.35
+    assert host_pal.is_dark is expected_host_dark, (
+        f"宿主 {host_hex} 极性判定异常: expected={expected_host_dark}, actual={host_pal.is_dark}"
+    )
+    assert host_cr >= 14.0, f"当前宿主配色对比度不足: {host_cr:.2f}:1"
+
+    dark_pal = resolve_palette("auto", "#070708")
     hud_lum = relative_luminance(dark_pal.pill_bg_hex)
     dark_cr = contrast_ratio(dark_pal.text_primary, dark_pal.pill_bg_hex)
 
-    assert dark_pal.is_dark is True, f"宿主 {host_hex} 应判定为深色，实际 is_dark={dark_pal.is_dark}"
+    assert dark_pal.is_dark is True, f"深色宿主 #070708 应判定为深色，实际 is_dark={dark_pal.is_dark}"
     assert hud_lum < 0.05, f"深色胶囊相对亮度过高: Y={hud_lum:.4f}"
     assert dark_cr >= 14.0, f"深色对比度不足: {dark_cr:.2f}:1"
 
@@ -53,13 +61,14 @@ def verify_color_homogeneity_and_contrast() -> None:
 
     # 验证单帧闪白滤波
     flt = ThemeSampleFilter(confirm_frames=2)
-    assert flt.feed(host_hex) == host_hex.upper()
-    assert flt.feed("#FFFFFF") == host_hex.upper(), "单帧 #FFFFFF 不应引起胶囊闪白"
+    assert flt.feed("#070708") == "#070708"
+    assert flt.feed("#FFFFFF") == "#070708", "单帧 #FFFFFF 不应引起胶囊闪白"
 
     print(
         f"[PASS] Invariant-1 颜色同源、对比度与防闪白: "
-        f"host={host_hex}(Y={host_lum:.4f}) -> hud={dark_pal.pill_bg_hex}(Y={hud_lum:.4f}), "
-        f"深色对比度={dark_cr:.2f}:1 (>=14:1), 浅色翻转对比度={light_cr:.2f}:1 (>=14:1)"
+        f"实机宿主={host_hex}(is_dark={host_pal.is_dark},CR={host_cr:.2f}:1) | "
+        f"深色基准=#070708->hud={dark_pal.pill_bg_hex}(Y={hud_lum:.4f},CR={dark_cr:.2f}:1) | "
+        f"浅色翻转CR={light_cr:.2f}:1 (>=14:1)"
     )
 
 

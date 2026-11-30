@@ -191,9 +191,12 @@ jobs:
             - **🍎 macOS（桌面安装包）**：下载 `AntigravityQuotaHUD_*_macOS.dmg`（或 `.zip`），拖入 **Applications（应用程序）** 文件夹即可。
 
             #### 二、核心特性
-            - **全窗口居中磁吸**：自动锁定 Antigravity / Antigravity IDE 主窗口顶栏正中央，拖动/全屏/半屏零延迟紧跟，全窗自动等比微放大至 `276×32`。
-            - **Apple Titanium Monochrome 质感**：深黑黑曜石 × 液态霜白（5H）× 哑光钛银（Weekly）等宽双生光纤轨，仅在 `≤20%` / `≤10%` 唤醒香槟金 / 苹果红预警色。
-            - **零算力消耗 & 静默保鲜容错**：直连官方 `agy -p "/usage" --output-format json`，网络抖动自动保鲜重试；支持 Apple Popover 展开面板、双环系统托盘与双端开机自启。
+            - **通用 AI 多目标居中磁吸**：在原 Antigravity 顶栏磁吸基础上，扩展支持 **Brave 浏览器（Claude / ChatGPT 网页标签自动识别）** 与 **Claude / ChatGPT 独立桌面端**；Windows 基于原生 `SetWinEventHook`（含 `EVENT_OBJECT_NAMECHANGE` 标签切换秒级响应），macOS 基于 `AppKit + Quartz` Z-order 探测与全屏 Space 悬浮，切到普通软件/普通网页自动隐藏，并支持详表三态模式切换（`跟随全部 AI` / `仅随反重力` / `常驻显示`）。
+            - **解耦多平台 Provider 插件层**：
+              - **Antigravity**：直连官方 `agy -p "/usage" --output-format json`，零算力消耗；
+              - **Claude**：防呆只读 `sessionKey` 配置，强制 `≥60s` 低频轮询 + `401/403/429` 自动熔断，零注入防风控；
+              - **ChatGPT**：混合估算模式（本地 7 天滑动窗口计数 + 限流状态倒计时 + 手动校准）。
+            - **Apple Titanium Monochrome 质感**：深黑黑曜石 × 液态霜白（5H）× 哑光钛银（Weekly）等宽双生光纤轨，支持全窗等比微放大至 `276×32`、Hover Peek 与 Apple Popover 展开面板。
 
             #### 三、文件校验 (SHA-256)
             | 文件名 | 大小 | SHA-256 校验值 |
@@ -206,4 +209,4 @@ jobs:
             - **💻 Windows SmartScreen**：若提示“Windows 已保护你的电脑”，点击 **【更多信息】 → 【仍要运行】** 即可。
             - **🍎 macOS Gatekeeper & 顶栏吸附权限**：
               1. 首次打开若拦截，前往 **【系统设置】→【隐私与安全性】** 点击 **【仍要打开】**（如提示损坏，终端执行 `sudo xattr -rd com.apple.quarantine "/Applications/AntigravityQuotaHUD.app"`）；
-              2. 如需顶栏自动居中磁吸，在 **【系统设置】→【隐私与安全性】→【屏幕录制与系统录音】** 中允许 `AntigravityQuotaHUD`。
+              2. 如需顶栏自动居中磁吸及自动识别 Brave 浏览器标签页标题，请在 **【系统设置】→【隐私与安全性】→【屏幕录制与系统录音】** 中允许 `AntigravityQuotaHUD`（纯读取窗口几何与标题，不录制屏幕内容）。

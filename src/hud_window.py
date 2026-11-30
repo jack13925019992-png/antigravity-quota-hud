@@ -32,18 +32,31 @@ from PySide6.QtGui import (
     QRadialGradient,
 )
 from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QFormLayout,
     QFrame,
     QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMenu,
     QPushButton,
+    QSpinBox,
+    QDoubleSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from .autostart import set_autostart
-from .config import HudConfig
+from .config import (
+    FOLLOW_ALL_AI,
+    FOLLOW_ALWAYS,
+    FOLLOW_ANTIGRAVITY_ONLY,
+    HudConfig,
+)
+from .providers.chatgpt import CHATGPT_PLANS
+from .providers.claude import load_claude_credentials
 from .quota_service import QuotaBucket, QuotaSnapshot
 from .theme import (
     ThemePalette,
@@ -57,9 +70,23 @@ from .theme import (
 from .window_dock import (
     TargetWindowInfo,
     configure_overlay_window,
-    find_antigravity_window,
-    inspect_antigravity_window_fast,
+    find_target_window,
+    has_screen_recording_permission,
+    inspect_target_window_fast,
+    should_show_hud_for_window,
 )
+
+PLATFORM_DISPLAY_NAMES: dict[str, str] = {
+    "antigravity": "Antigravity",
+    "claude": "Claude",
+    "chatgpt": "ChatGPT",
+}
+
+FOLLOW_MODE_LABELS: dict[str, str] = {
+    FOLLOW_ALL_AI: "◈ 跟随全部 AI",
+    FOLLOW_ANTIGRAVITY_ONLY: "◐ 仅随反重力",
+    FOLLOW_ALWAYS: "◉ 常驻显示",
+}
 
 logger = logging.getLogger(__name__)
 
@@ -424,8 +451,245 @@ class BucketRowWidget(QFrame):
         self.delta_lbl.setStyleSheet(f"color: {d_color}; font-size: 11px; font-weight: 600; border: none; background: transparent;")
 
 
+class ClaudeConfigDialog(QDialog):
+    """Claude 只读防呆配置弹窗（仅存本机，强制 ≥60 秒轮询，不注入官方客户端）"""
+
+    def __init__(self, palette: ThemePalette, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Claude 只读配置")
+        self.setModal(True)
+        self.setFixedWidth(360)
+        self.cleared = False
+        self.session_key = ""
+        self.org_id = ""
+
+        cur_key, cur_org = load_claude_credentials()
+
+        bg = "#12141A" if palette.is_dark else "#FCFDFF"
+        fg = palette.text_primary
+        sub = palette.text_secondary
+        bd = "rgba(255, 255, 255, 34)" if palette.is_dark else "rgba(15, 23, 42, 26)"
+        inp_bg = "rgba(255, 255, 255, 14)" if palette.is_dark else "rgba(15, 23, 42, 8)"
+        self.setStyleSheet(
+            f"QDialog {{ background: {bg}; color: {fg}; }}"
+            f"QLabel {{ color: {fg}; font-size: 12px; }}"
+            f"QLineEdit {{ background: {inp_bg}; color: {fg}; border: 1px solid {bd}; border-radius: 7px; padding: 6px 8px; font-size: 12px; }}"
+            f"QPushButton {{ background: {palette.btn_bg}; color: {fg}; border: 1px solid {bd}; border-radius: 7px; padding: 5px 10px; font-size: 11px; }}"
+            f"QPushButton:hover {{ background: {palette.btn_hover}; }}"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        hint_lbl = QLabel(
+            "只读防风控说明：仅调用官方只读 /usage 查询接口，最小间隔强制 60 秒；"
+            "凭据仅加密/受限存放在本机应用目录，不会修改浏览器或桌面端。"
+        )
+        hint_lbl.setWordWrap(True)
+        hint_lbl.setStyleSheet(f"color: {sub}; font-size: 11px;")
+        root.addWidget(hint_lbl)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        key_row = QHBoxLayout()
+        key_row.setSpacing(6)
+        self.key_edit = QLineEdit(cur_key)
+        self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
+        self.key_edit.setPlaceholderText("粘贴浏览器 Cookie 中的 sessionKey (sk-ant-sid...)")
+        toggle_btn = QPushButton("显示")
+        toggle_btn.setFixedWidth(48)
+
+        def _toggle_echo() -> None:
+            is_pwd = self.key_edit.echoMode() == QLineEdit.EchoMode.Password
+            self.key_edit.setEchoMode(QLineEdit.EchoMode.Normal if is_pwd else QLineEdit.EchoMode.Password)
+            toggle_btn.setText("隐藏" if is_pwd else "显示")
+
+        toggle_btn.clicked.connect(_toggle_echo)
+        key_row.addWidget(self.key_edit)
+        key_row.addWidget(toggle_btn)
+
+        self.org_edit = QLineEdit(cur_org)
+        self.org_edit.setPlaceholderText("选填，留空将自动探测 Organization UUID")
+
+        form.addRow("sessionKey:", key_row)
+        form.addRow("Org ID:", self.org_edit)
+        root.addLayout(form)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        clear_btn = QPushButton("清除凭据")
+        cancel_btn = QPushButton("取消")
+        save_btn = QPushButton("保存并刷新")
+        save_btn.setStyleSheet(
+            f"QPushButton {{ background: {palette.btn_active_bg}; color: {palette.btn_active_text}; font-weight: 600; }}"
+        )
+
+        clear_btn.clicked.connect(self._on_clear)
+        cancel_btn.clicked.connect(self.reject)
+        save_btn.clicked.connect(self._on_save)
+
+        btn_row.addWidget(clear_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(save_btn)
+        root.addLayout(btn_row)
+
+    def _on_clear(self) -> None:
+        self.cleared = True
+        self.accept()
+
+    def _on_save(self) -> None:
+        self.session_key = self.key_edit.text().strip()
+        self.org_id = self.org_edit.text().strip()
+        if not self.session_key:
+            self.key_edit.setFocus()
+            return
+        self.accept()
+
+
+class ChatGPTCalibrateDialog(QDialog):
+    """ChatGPT 混合估算参数与手动校准弹窗"""
+
+    def __init__(
+        self,
+        palette: ThemePalette,
+        cur_plan: str = "plus",
+        cur_short_h: int = 3,
+        cur_short_limit: int = 80,
+        cur_weekly_limit: int = 400,
+        cur_short_rem_pct: float = 100.0,
+        cur_weekly_rem_pct: float = 100.0,
+        parent: Optional[QWidget] = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("ChatGPT 手动校准")
+        self.setModal(True)
+        self.setFixedWidth(360)
+        self.reset_requested = False
+        self.result_payload: dict = {}
+
+        bg = "#12141A" if palette.is_dark else "#FCFDFF"
+        fg = palette.text_primary
+        sub = palette.text_secondary
+        bd = "rgba(255, 255, 255, 34)" if palette.is_dark else "rgba(15, 23, 42, 26)"
+        inp_bg = "rgba(255, 255, 255, 14)" if palette.is_dark else "rgba(15, 23, 42, 8)"
+        self.setStyleSheet(
+            f"QDialog {{ background: {bg}; color: {fg}; }}"
+            f"QLabel {{ color: {fg}; font-size: 12px; }}"
+            f"QComboBox, QSpinBox, QDoubleSpinBox {{ background: {inp_bg}; color: {fg}; border: 1px solid {bd}; border-radius: 7px; padding: 4px 8px; font-size: 12px; }}"
+            f"QPushButton {{ background: {palette.btn_bg}; color: {fg}; border: 1px solid {bd}; border-radius: 7px; padding: 5px 10px; font-size: 11px; }}"
+            f"QPushButton:hover {{ background: {palette.btn_hover}; }}"
+        )
+
+        root = QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+
+        tip = QLabel("官方不直接暴露 ChatGPT 精确百分比，可通过套餐模板或当前实际体感剩余百分比随时校准。")
+        tip.setWordWrap(True)
+        tip.setStyleSheet(f"color: {sub}; font-size: 11px;")
+        root.addWidget(tip)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+
+        self.plan_combo = QComboBox()
+        plan_keys = ["plus", "team", "pro", "custom"]
+        for k in plan_keys:
+            self.plan_combo.addItem(str(CHATGPT_PLANS[k]["label"]), k)
+        if cur_plan in plan_keys:
+            self.plan_combo.setCurrentIndex(plan_keys.index(cur_plan))
+
+        self.short_h_spin = QSpinBox()
+        self.short_h_spin.setRange(1, 24)
+        self.short_h_spin.setValue(int(cur_short_h))
+
+        self.short_limit_spin = QSpinBox()
+        self.short_limit_spin.setRange(1, 5000)
+        self.short_limit_spin.setValue(int(cur_short_limit))
+
+        self.weekly_limit_spin = QSpinBox()
+        self.weekly_limit_spin.setRange(1, 20000)
+        self.weekly_limit_spin.setValue(int(cur_weekly_limit))
+
+        self.short_rem_spin = QDoubleSpinBox()
+        self.short_rem_spin.setRange(0.0, 100.0)
+        self.short_rem_spin.setDecimals(1)
+        self.short_rem_spin.setSuffix(" %")
+        self.short_rem_spin.setValue(float(cur_short_rem_pct))
+
+        self.weekly_rem_spin = QDoubleSpinBox()
+        self.weekly_rem_spin.setRange(0.0, 100.0)
+        self.weekly_rem_spin.setDecimals(1)
+        self.weekly_rem_spin.setSuffix(" %")
+        self.weekly_rem_spin.setValue(float(cur_weekly_rem_pct))
+
+        self.reset_min_spin = QSpinBox()
+        self.reset_min_spin.setRange(0, 7 * 1440)
+        self.reset_min_spin.setSpecialValueText("保持自动推算")
+        self.reset_min_spin.setSuffix(" 分钟后重置")
+        self.reset_min_spin.setValue(0)
+
+        def _on_plan_changed(idx: int) -> None:
+            pk = self.plan_combo.itemData(idx)
+            if pk in CHATGPT_PLANS and pk != "custom":
+                preset = CHATGPT_PLANS[pk]
+                self.short_h_spin.setValue(int(preset["short_window_hours"]))
+                self.short_limit_spin.setValue(int(preset["short_limit"]))
+                self.weekly_limit_spin.setValue(int(preset["weekly_limit"]))
+
+        self.plan_combo.currentIndexChanged.connect(_on_plan_changed)
+
+        form.addRow("订阅套餐:", self.plan_combo)
+        form.addRow("短窗时长(小时):", self.short_h_spin)
+        form.addRow("短窗参考上限:", self.short_limit_spin)
+        form.addRow("每周参考上限:", self.weekly_limit_spin)
+        form.addRow("短窗剩余校准:", self.short_rem_spin)
+        form.addRow("每周剩余校准:", self.weekly_rem_spin)
+        form.addRow("重置倒计时:", self.reset_min_spin)
+        root.addLayout(form)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        reset_btn = QPushButton("清空归零")
+        cancel_btn = QPushButton("取消")
+        apply_btn = QPushButton("应用校准")
+        apply_btn.setStyleSheet(
+            f"QPushButton {{ background: {palette.btn_active_bg}; color: {palette.btn_active_text}; font-weight: 600; }}"
+        )
+
+        reset_btn.clicked.connect(self._on_reset)
+        cancel_btn.clicked.connect(self.reject)
+        apply_btn.clicked.connect(self._on_apply)
+
+        btn_row.addWidget(reset_btn)
+        btn_row.addStretch(1)
+        btn_row.addWidget(cancel_btn)
+        btn_row.addWidget(apply_btn)
+        root.addLayout(btn_row)
+
+    def _on_reset(self) -> None:
+        self.reset_requested = True
+        self.accept()
+
+    def _on_apply(self) -> None:
+        reset_mins = self.reset_min_spin.value()
+        self.result_payload = {
+            "plan": str(self.plan_combo.currentData() or "plus"),
+            "short_window_hours": self.short_h_spin.value(),
+            "short_limit": self.short_limit_spin.value(),
+            "weekly_limit": self.weekly_limit_spin.value(),
+            "short_remaining_pct": self.short_rem_spin.value(),
+            "weekly_remaining_pct": self.weekly_rem_spin.value(),
+            "reset_in_minutes": reset_mins if reset_mins > 0 else None,
+        }
+        self.accept()
+
+
 class DetailPopup(QWidget):
-    """Apple Popover 风格展开式全组详细算力仪表盘"""
+    """Apple Popover 风格展开式多平台算力仪表盘"""
 
     refresh_clicked = Signal()
     toggle_dock_clicked = Signal()
@@ -435,6 +699,13 @@ class DetailPopup(QWidget):
     toggle_autostart_clicked = Signal()
     toggle_pin_clicked = Signal()
     select_primary_group_clicked = Signal(str)
+    select_platform_clicked = Signal(str)
+    claude_config_saved = Signal(str, str)
+    claude_config_cleared = Signal()
+    chatgpt_record_clicked = Signal()
+    chatgpt_rate_limit_clicked = Signal(int)
+    chatgpt_calibrated = Signal(dict)
+    chatgpt_reset_clicked = Signal()
     dismiss_requested = Signal()
     close_clicked = Signal()
 
@@ -452,8 +723,11 @@ class DetailPopup(QWidget):
         self._palette: Optional[ThemePalette] = None
         self._last_snapshot: Optional[QuotaSnapshot] = None
         self._last_config: Optional[HudConfig] = None
+        self._active_platform: str = "antigravity"
+        self._host_kind: str = "desktop"
         self._overlay_configured = False
         self._shown_at_ts = 0.0
+        self._modal_open = False
 
         self._fade_anim = QVariantAnimation(self)
         self._fade_anim.setDuration(140)
@@ -480,6 +754,7 @@ class DetailPopup(QWidget):
         header = QHBoxLayout()
         header.setSpacing(6)
         self.header_title = QLabel("Antigravity 算力详情")
+        self.source_badge = QLabel("")
         self.sync_lbl = QLabel("同步中...")
         self.pin_btn = QPushButton("○")
         self.pin_btn.setToolTip("固定面板（不随失焦自动收起）")
@@ -494,11 +769,25 @@ class DetailPopup(QWidget):
         self.close_btn.clicked.connect(self.close_clicked.emit)
 
         header.addWidget(self.header_title)
+        header.addWidget(self.source_badge)
         header.addStretch(1)
         header.addWidget(self.sync_lbl)
         header.addWidget(self.pin_btn)
         header.addWidget(self.close_btn)
         layout.addLayout(header)
+
+        # 平台快速切换栏（Antigravity / Claude / ChatGPT）
+        platform_row = QHBoxLayout()
+        platform_row.setSpacing(6)
+        self._platform_btns: dict[str, QPushButton] = {}
+        for pid, label in (("antigravity", "Antigravity"), ("claude", "Claude"), ("chatgpt", "ChatGPT")):
+            btn = QPushButton(label)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(22)
+            btn.clicked.connect(lambda _checked=False, p=pid: self.select_platform_clicked.emit(p))
+            self._platform_btns[pid] = btn
+            platform_row.addWidget(btn)
+        layout.addLayout(platform_row)
 
         self.stale_banner = QLabel("")
         self.stale_banner.setWordWrap(True)
@@ -510,10 +799,40 @@ class DetailPopup(QWidget):
         self.groups_layout.setSpacing(10)
         layout.addLayout(self.groups_layout)
 
+        # 平台专属工具条（仅在 Claude / ChatGPT 时按需显露）
+        self.provider_bar = QWidget(self)
+        pb_layout = QHBoxLayout(self.provider_bar)
+        pb_layout.setContentsMargins(0, 0, 0, 0)
+        pb_layout.setSpacing(6)
+
+        self.claude_cfg_btn = QPushButton("⚙ 只读凭据配置")
+        self.claude_cfg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.claude_cfg_btn.setFixedHeight(25)
+        self.claude_cfg_btn.clicked.connect(self._open_claude_dialog)
+        self.claude_note_lbl = QLabel("≥60s 低频只读 · 防风控")
+
+        self.gpt_plus1_btn = QPushButton("+1 对话")
+        self.gpt_limit_btn = QPushButton("标记限流")
+        self.gpt_cal_btn = QPushButton("手动校准")
+        for btn in (self.gpt_plus1_btn, self.gpt_limit_btn, self.gpt_cal_btn):
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(25)
+        self.gpt_plus1_btn.clicked.connect(self.chatgpt_record_clicked.emit)
+        self.gpt_limit_btn.clicked.connect(lambda: self.chatgpt_rate_limit_clicked.emit(180))
+        self.gpt_cal_btn.clicked.connect(self._open_chatgpt_dialog)
+
+        pb_layout.addWidget(self.claude_cfg_btn)
+        pb_layout.addWidget(self.claude_note_lbl)
+        pb_layout.addWidget(self.gpt_plus1_btn)
+        pb_layout.addWidget(self.gpt_limit_btn)
+        pb_layout.addWidget(self.gpt_cal_btn)
+        self.provider_bar.hide()
+        layout.addWidget(self.provider_bar)
+
         ctrl_row1 = QHBoxLayout()
         ctrl_row1.setSpacing(6)
         self.dock_btn = QPushButton("◎ 居中磁吸")
-        self.scope_btn = QPushButton("◐ 仅随反重力")
+        self.scope_btn = QPushButton("◈ 跟随全部 AI")
         self.refresh_btn = QPushButton("↻ 立即刷新")
         for btn in (self.dock_btn, self.scope_btn, self.refresh_btn):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -541,6 +860,59 @@ class DetailPopup(QWidget):
         ctrl_row2.addWidget(self.interval_btn)
         ctrl_row2.addWidget(self.autostart_btn)
         layout.addLayout(ctrl_row2)
+
+    def _open_claude_dialog(self) -> None:
+        if not self._palette:
+            return
+        self._modal_open = True
+        try:
+            dlg = ClaudeConfigDialog(self._palette, self)
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                if dlg.cleared:
+                    self.claude_config_cleared.emit()
+                elif dlg.session_key:
+                    self.claude_config_saved.emit(dlg.session_key, dlg.org_id)
+        finally:
+            self._modal_open = False
+            self._shown_at_ts = time.monotonic()
+
+    def _open_chatgpt_dialog(self) -> None:
+        if not self._palette:
+            return
+        from .providers.chatgpt import ChatGPTState
+
+        st = ChatGPTState.load()
+        cur_s_rem = 100.0
+        cur_w_rem = 100.0
+        if self._last_snapshot and self._last_snapshot.ok and self._last_snapshot.groups:
+            g = self._last_snapshot.groups[0]
+            b5 = g.get_bucket("5h")
+            bw = g.get_bucket("weekly")
+            if b5:
+                cur_s_rem = b5.remaining_pct
+            if bw:
+                cur_w_rem = bw.remaining_pct
+
+        self._modal_open = True
+        try:
+            dlg = ChatGPTCalibrateDialog(
+                self._palette,
+                cur_plan=st.plan,
+                cur_short_h=st.short_window_hours,
+                cur_short_limit=st.short_limit,
+                cur_weekly_limit=st.weekly_limit,
+                cur_short_rem_pct=cur_s_rem,
+                cur_weekly_rem_pct=cur_w_rem,
+                parent=self,
+            )
+            if dlg.exec() == QDialog.DialogCode.Accepted:
+                if dlg.reset_requested:
+                    self.chatgpt_reset_clicked.emit()
+                elif dlg.result_payload:
+                    self.chatgpt_calibrated.emit(dlg.result_payload)
+        finally:
+            self._modal_open = False
+            self._shown_at_ts = time.monotonic()
 
     def _on_fade_value(self, val: object) -> None:
         self.setWindowOpacity(max(0.0, min(1.0, float(val))))
@@ -574,7 +946,8 @@ class DetailPopup(QWidget):
         super().changeEvent(event)
         if event.type() == QEvent.Type.ActivationChange:
             if (
-                not self.isActiveWindow()
+                not self._modal_open
+                and not self.isActiveWindow()
                 and self.isVisible()
                 and self._last_config is not None
                 and not self._last_config.detail_pinned
@@ -589,11 +962,41 @@ class DetailPopup(QWidget):
             if widget is not None:
                 widget.deleteLater()
 
-    def render(self, snapshot: Optional[QuotaSnapshot], config: HudConfig, palette: ThemePalette, refreshing: bool = False) -> None:
+    def render(
+        self,
+        snapshot: Optional[QuotaSnapshot],
+        config: HudConfig,
+        palette: ThemePalette,
+        refreshing: bool = False,
+        platform_id: str = "antigravity",
+        host_kind: str = "desktop",
+    ) -> None:
         self._palette = palette
         self._last_snapshot = snapshot
         self._last_config = config
+        self._active_platform = (platform_id or "antigravity").strip().lower()
+        self._host_kind = (host_kind or "desktop").strip().lower()
         now_utc = datetime.now(timezone.utc)
+
+        pname = PLATFORM_DISPLAY_NAMES.get(self._active_platform, "AI")
+        self.header_title.setText(f"{pname} 算力详情")
+
+        badge_parts: list[str] = []
+        if self._host_kind == "brave" and self._active_platform != "antigravity":
+            badge_parts.append("Brave")
+        elif self._active_platform != "antigravity":
+            badge_parts.append("桌面")
+        if snapshot and snapshot.is_estimated:
+            badge_parts.append("估算")
+        if badge_parts:
+            self.source_badge.setText(" · ".join(badge_parts))
+            self.source_badge.setStyleSheet(
+                f"background: {palette.btn_bg}; color: {palette.text_secondary}; "
+                f"border: 1px solid {palette.card_border}; border-radius: 5px; font-size: 10px; padding: 1px 5px;"
+            )
+            self.source_badge.show()
+        else:
+            self.source_badge.hide()
 
         self._shadow_fx.setColor(QColor(0, 0, 0, 145 if palette.is_dark else 58))
         self.container.setStyleSheet(
@@ -608,13 +1011,25 @@ class DetailPopup(QWidget):
             self.sync_lbl.setText(f"缓存 {snapshot.fetched_at.astimezone().strftime('%H:%M')}")
         elif snapshot and snapshot.ok:
             self.sync_lbl.setText(f"更新 {snapshot.fetched_at.astimezone().strftime('%H:%M:%S')}")
+        elif snapshot and snapshot.needs_config:
+            self.sync_lbl.setText("待配置")
         else:
             self.sync_lbl.setText("连接异常")
         self.sync_lbl.setStyleSheet(f"color: {palette.text_muted}; font-size: 11px; background: transparent;")
 
+        banner_text = ""
         if snapshot and snapshot.ok and snapshot.stale:
             hhmm = snapshot.fetched_at.astimezone().strftime("%H:%M")
-            self.stale_banner.setText(f"网络波动 · 当前展示 {hhmm} 缓存数据（可点下方立即刷新重试）")
+            banner_text = f"网络波动 · 当前展示 {hhmm} 缓存数据（可点下方立即刷新重试）"
+        elif (
+            sys.platform == "darwin"
+            and config.follow_mode == FOLLOW_ALL_AI
+            and not has_screen_recording_permission()
+        ):
+            banner_text = "macOS 提示：如需自动识别 Brave 网页标签，请在「系统设置 → 屏幕录制」授权本应用"
+
+        if banner_text:
+            self.stale_banner.setText(banner_text)
             banner_bg = "rgba(240, 190, 94, 20)" if palette.is_dark else "rgba(180, 83, 9, 18)"
             banner_fg = "#F0BE5E" if palette.is_dark else "#B45309"
             banner_bd = "rgba(240, 190, 94, 52)" if palette.is_dark else "rgba(180, 83, 9, 48)"
@@ -635,13 +1050,35 @@ class DetailPopup(QWidget):
                 f"QPushButton:hover {{ background: {palette.btn_hover}; color: {palette.text_primary}; }}"
             )
 
+        for pid, pbtn in self._platform_btns.items():
+            pbtn.setStyleSheet(_btn_style(pid == self._active_platform))
+
+        if self._active_platform == "claude":
+            self.provider_bar.show()
+            self.claude_cfg_btn.show()
+            self.claude_note_lbl.show()
+            self.claude_cfg_btn.setStyleSheet(_btn_style(bool(snapshot and snapshot.needs_config)))
+            self.claude_note_lbl.setStyleSheet(f"color: {palette.text_muted}; font-size: 10.5px; background: transparent;")
+            self.gpt_plus1_btn.hide()
+            self.gpt_limit_btn.hide()
+            self.gpt_cal_btn.hide()
+        elif self._active_platform == "chatgpt":
+            self.provider_bar.show()
+            self.claude_cfg_btn.hide()
+            self.claude_note_lbl.hide()
+            for btn in (self.gpt_plus1_btn, self.gpt_limit_btn, self.gpt_cal_btn):
+                btn.show()
+                btn.setStyleSheet(_btn_style(False))
+        else:
+            self.provider_bar.hide()
+
         self.pin_btn.setText("◉" if config.detail_pinned else "○")
         self.pin_btn.setStyleSheet(_btn_style(config.detail_pinned))
         self.close_btn.setStyleSheet(_btn_style(False))
         self.dock_btn.setText("◎ 居中磁吸" if config.dock_mode == "dock" else "◇ 自由悬浮")
         self.dock_btn.setStyleSheet(_btn_style(config.dock_mode == "dock"))
-        self.scope_btn.setText("◐ 仅随反重力" if config.only_with_antigravity else "◈ 全局常驻")
-        self.scope_btn.setStyleSheet(_btn_style(config.only_with_antigravity))
+        self.scope_btn.setText(FOLLOW_MODE_LABELS.get(config.follow_mode, "◈ 跟随全部 AI"))
+        self.scope_btn.setStyleSheet(_btn_style(config.follow_mode != FOLLOW_ALWAYS))
         self.refresh_btn.setStyleSheet(_btn_style(False))
 
         theme_names = {"auto": "自动(随软件)", "dark": "深色", "light": "浅色"}
@@ -654,16 +1091,20 @@ class DetailPopup(QWidget):
 
         self._clear_groups()
         if not snapshot:
-            lbl = QLabel("正在读取官方算力数据...")
+            lbl = QLabel(f"正在读取 {pname} 算力数据...")
             lbl.setStyleSheet(f"color: {palette.text_secondary}; font-size: 12px; padding: 8px; background: transparent;")
             self.groups_layout.addWidget(lbl)
         elif not snapshot.ok:
-            lbl = QLabel(f"读取异常：{snapshot.error}")
+            msg = snapshot.error
+            if snapshot.hint:
+                msg = f"{msg}\n{snapshot.hint}"
+            lbl = QLabel(msg if snapshot.needs_config else f"读取异常：{msg}")
             lbl.setWordWrap(True)
-            lbl.setStyleSheet("color: #EF4444; font-size: 12px; padding: 8px; background: transparent;")
+            color = palette.text_secondary if snapshot.needs_config else "#EF4444"
+            lbl.setStyleSheet(f"color: {color}; font-size: 12px; padding: 8px; background: transparent;")
             self.groups_layout.addWidget(lbl)
         else:
-            primary_grp = snapshot.find_primary_group(config.primary_group_keyword)
+            primary_grp = snapshot.find_primary_group(config.get_primary_group(self._active_platform))
             for g in snapshot.groups:
                 grp_box = QWidget(self)
                 grp_l = QVBoxLayout(grp_box)
@@ -718,13 +1159,20 @@ def _parse_rgba(rgba_str: str) -> QColor:
 
 
 class TopBarHud(QWidget):
-    """纯矢量自绘 Apple 灵动岛风格微雕双生光纤胶囊（基准 236x28，全窗自动微放大，居中磁吸）"""
+    """纯矢量自绘 Apple 灵动岛风格微雕双生光纤胶囊（基准 236x28，全窗自动微放大，多目标居中磁吸）"""
 
     request_refresh = Signal()
     request_manual_refresh = Signal()
     request_quit = Signal()
     target_window_changed = Signal(int)
     window_motion_detected = Signal()
+    platform_changed = Signal(str)
+    claude_config_updated = Signal(str, str)
+    claude_config_cleared = Signal()
+    chatgpt_record_clicked = Signal()
+    chatgpt_rate_limit_clicked = Signal(int)
+    chatgpt_calibrated = Signal(dict)
+    chatgpt_reset_clicked = Signal()
 
     def __init__(self, config: HudConfig) -> None:
         super().__init__()
@@ -733,6 +1181,10 @@ class TopBarHud(QWidget):
         self._sampled_hex: Optional[str] = None
         self.palette = resolve_palette(config.theme, self._sampled_hex)
         self.snapshot: Optional[QuotaSnapshot] = None
+        self._snapshots: dict[str, QuotaSnapshot] = {}
+        self.active_platform: str = "antigravity"
+        self.active_host_kind: str = "desktop"
+        self._manual_view_platform: Optional[str] = None
         self.refreshing = False
         self._manual_refreshing = False
         self._own_pid = os.getpid()
@@ -820,6 +1272,13 @@ class TopBarHud(QWidget):
         self.detail.toggle_autostart_clicked.connect(self.toggle_autostart)
         self.detail.toggle_pin_clicked.connect(self.toggle_pin)
         self.detail.select_primary_group_clicked.connect(self.select_primary_group)
+        self.detail.select_platform_clicked.connect(self.select_view_platform)
+        self.detail.claude_config_saved.connect(self.claude_config_updated.emit)
+        self.detail.claude_config_cleared.connect(self.claude_config_cleared.emit)
+        self.detail.chatgpt_record_clicked.connect(self.chatgpt_record_clicked.emit)
+        self.detail.chatgpt_rate_limit_clicked.connect(self.chatgpt_rate_limit_clicked.emit)
+        self.detail.chatgpt_calibrated.connect(self.chatgpt_calibrated.emit)
+        self.detail.chatgpt_reset_clicked.connect(self.chatgpt_reset_clicked.emit)
         self.detail.dismiss_requested.connect(self.dismiss_detail)
         self.detail.close_clicked.connect(self.hide_detail)
 
@@ -919,8 +1378,17 @@ class TopBarHud(QWidget):
             self._anim_wk.setEndValue(tw)
             self._anim_wk.start()
 
+    def current_view_platform(self) -> str:
+        if self._manual_view_platform:
+            return self._manual_view_platform
+        return self.active_platform or "antigravity"
+
     def _sync_palette(self) -> bool:
-        new_pal = resolve_palette(self.config.theme, self._sampled_hex)
+        new_pal = resolve_palette(
+            self.config.theme,
+            self._sampled_hex,
+            allow_host_file=(self.active_platform == "antigravity"),
+        )
         changed = (new_pal.is_dark != self.palette.is_dark) or (new_pal.pill_bg_hex != self.palette.pill_bg_hex)
         self.palette = new_pal
         sig = f"theme={new_pal.name}(host={new_pal.host_surface_hex},pill={new_pal.pill_bg_hex})"
@@ -928,6 +1396,36 @@ class TopBarHud(QWidget):
             self._last_theme_log = sig
             logger.info("Theme synchronized: %s", sig)
         return changed
+
+    def _render_detail(self) -> None:
+        view_pid = self.current_view_platform()
+        view_snap = self._snapshots.get(view_pid) or (
+            self.snapshot if (self.snapshot and self.snapshot.platform_id == view_pid) else None
+        )
+        host_kind = self.active_host_kind if view_pid == self.active_platform else "desktop"
+        self.detail.render(
+            view_snap,
+            self.config,
+            self.palette,
+            refreshing=self.refreshing,
+            platform_id=view_pid,
+            host_kind=host_kind,
+        )
+
+    def _apply_active_snapshot_to_gauges(self) -> None:
+        view_pid = self.current_view_platform()
+        snap = self._snapshots.get(view_pid)
+        self.snapshot = snap
+        if snap and snap.ok:
+            primary = snap.find_primary_group(self.config.get_primary_group(view_pid))
+            b5 = primary.get_bucket("5h") if primary else None
+            bw = primary.get_bucket("weekly") if primary else None
+            self._animate_gauges(
+                b5.remaining_pct if b5 else 0.0,
+                bw.remaining_pct if bw else 0.0,
+            )
+        else:
+            self._animate_gauges(0.0, 0.0)
 
     def set_refreshing(self, flag: bool, manual: bool = False) -> None:
         self.refreshing = flag
@@ -940,13 +1438,21 @@ class TopBarHud(QWidget):
             self._pulse_phase = 0.0
         self.update()
         if self.detail.isVisible():
-            self.detail.render(self.snapshot, self.config, self.palette, refreshing=flag)
+            self._render_detail()
+
+    def select_view_platform(self, platform_id: str) -> None:
+        pid = (platform_id or "antigravity").strip().lower()
+        self._manual_view_platform = None if pid == self.active_platform else pid
+        self._apply_active_snapshot_to_gauges()
+        self.platform_changed.emit(pid)
+        self.render_now()
 
     def select_primary_group(self, keyword: str) -> None:
-        kw = (keyword or "gemini").strip().lower()
-        if kw == self.config.primary_group_keyword:
+        view_pid = self.current_view_platform()
+        kw = (keyword or self.config.get_primary_group(view_pid)).strip().lower()
+        if kw == self.config.get_primary_group(view_pid):
             return
-        self.config.primary_group_keyword = kw
+        self.config.set_primary_group(view_pid, kw)
         self.config.save()
         if self.snapshot and self.snapshot.ok:
             primary = self.snapshot.find_primary_group(kw)
@@ -958,16 +1464,19 @@ class TopBarHud(QWidget):
             )
         self.render_now()
 
-    def update_snapshot(self, snapshot: QuotaSnapshot) -> None:
-        self.snapshot = snapshot
-        if snapshot.ok:
-            primary = snapshot.find_primary_group(self.config.primary_group_keyword)
-            b5 = primary.get_bucket("5h") if primary else None
-            bw = primary.get_bucket("weekly") if primary else None
-            self._animate_gauges(
-                b5.remaining_pct if b5 else 0.0,
-                bw.remaining_pct if bw else 0.0,
-            )
+    def update_snapshot(self, snapshot: QuotaSnapshot, platform_id: Optional[str] = None) -> None:
+        pid = (platform_id or getattr(snapshot, "platform_id", "") or "antigravity").strip().lower()
+        self._snapshots[pid] = snapshot
+        if pid == self.current_view_platform():
+            self.snapshot = snapshot
+            if snapshot.ok:
+                primary = snapshot.find_primary_group(self.config.get_primary_group(pid))
+                b5 = primary.get_bucket("5h") if primary else None
+                bw = primary.get_bucket("weekly") if primary else None
+                self._animate_gauges(
+                    b5.remaining_pct if b5 else 0.0,
+                    bw.remaining_pct if bw else 0.0,
+                )
         self.render_now()
 
     def render_now(self) -> None:
@@ -975,7 +1484,7 @@ class TopBarHud(QWidget):
         self.update()
         self.update_dock_position()
         if self.detail.isVisible():
-            self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
+            self._render_detail()
             self._position_detail()
 
     def paintEvent(self, _event: object) -> None:
@@ -1034,6 +1543,7 @@ class TopBarHud(QWidget):
             painter.drawLine(QPoint(int(round(bx)), 1), QPoint(int(round(bx + beacon_w)), 1))
 
         now_utc = datetime.now(timezone.utc)
+        view_pid = self.current_view_platform()
         snap = self.snapshot
         layout = compute_twin_track_layout(w, h)
         pad_x = layout["pad_x"]
@@ -1042,7 +1552,11 @@ class TopBarHud(QWidget):
         # 确定第一层信息：左侧高信噪比三段式 + 右侧悬停轻显
         dot_color = QColor("#9CA3AF")
         prefix_text = ""
-        value_text = "同步官方算力中..."
+        value_text = (
+            "同步官方算力中..."
+            if view_pid == "antigravity"
+            else f"同步 {PLATFORM_DISPLAY_NAMES.get(view_pid, '')} 中..."
+        )
         suffix_text = ""
         right_text = ""
         right_color = QColor(p.text_secondary)
@@ -1050,39 +1564,57 @@ class TopBarHud(QWidget):
         pct_wk = self._disp_wk
 
         if snap and not snap.ok:
-            dot_color = QColor("#EF4444")
-            value_text = "读取失败 · 点此查看"
-            right_text = "↻"
+            if snap.needs_config:
+                dot_color = QColor("#8A93A2")
+                value_text = f"{PLATFORM_DISPLAY_NAMES.get(view_pid, 'AI')} · 点此配置"
+                right_text = "⚙"
+            else:
+                dot_color = QColor("#EF4444")
+                value_text = "读取失败 · 点此查看"
+                right_text = "↻"
             pct_5h = 0.0
             pct_wk = 0.0
         elif snap and snap.ok:
-            primary = snap.find_primary_group(self.config.primary_group_keyword)
+            primary = snap.find_primary_group(self.config.get_primary_group(view_pid))
             b5 = primary.get_bucket("5h") if primary else None
             bw = primary.get_bucket("weekly") if primary else None
-            grp_tag = ""
-            if primary and primary.keyword != "gemini":
-                grp_tag = "C/G " if "claude" in primary.short_name.lower() else f"{primary.short_name[:4]} "
 
-            if b5:
+            if view_pid == "claude":
+                grp_tag = "CL "
+            elif view_pid == "chatgpt":
+                grp_tag = "GPT "
+            else:
+                grp_tag = ""
+                if primary and primary.keyword != "gemini":
+                    grp_tag = "C/G " if "claude" in primary.short_name.lower() else f"{primary.short_name[:4]} "
+
+            main_bucket = b5 or bw
+            if main_bucket:
                 dot_hex = status_dot_color(
-                    b5.remaining_pct,
+                    main_bucket.remaining_pct,
                     is_dark=p.is_dark,
                     stale_warn=(snap.stale and snap.consecutive_failures >= 3),
                 )
                 dot_color = QColor(dot_hex)
-                cd5 = b5.format_countdown_short(now_utc)
-                prefix_text = f"{grp_tag}5H "
-                value_text = f"{b5.remaining_pct:.1f}%"
-                suffix_text = f" · {cd5}"
+                cd_main = main_bucket.format_countdown_short(now_utc)
+                win_tag = "5H " if main_bucket is b5 else "WK "
+                if view_pid == "chatgpt" and main_bucket is b5:
+                    win_tag = ""
+                prefix_text = f"{grp_tag}{win_tag}"
+                value_text = f"{main_bucket.remaining_pct:.1f}%"
+                suffix_text = f" · {cd_main}"
 
-                d_txt, d_kind = _format_delta_badge(b5.delta_session)
+                d_txt, d_kind = _format_delta_badge(main_bucket.delta_session)
                 if self._hovered and d_txt:
                     right_text = f"本次 {d_txt}"
                     right_color = QColor(p.delta_down if d_kind == "down" else p.delta_up)
                 elif self._hovered and snap.stale:
                     right_text = "缓存"
                     right_color = QColor("#F0BE5E" if p.is_dark else "#B45309")
-                elif bw:
+                elif self._hovered and snap.is_estimated:
+                    right_text = "估算"
+                    right_color = QColor(p.text_muted)
+                elif bw and main_bucket is b5:
                     right_text = f"周 {bw.remaining_pct:.1f}%"
                     if bw.remaining_pct <= 20.0:
                         _, _, wk_accent = weekly_gauge_colors(bw.remaining_pct, is_dark=p.is_dark)
@@ -1091,7 +1623,7 @@ class TopBarHud(QWidget):
                     right_text = d_txt
                     right_color = QColor(p.delta_down if d_kind == "down" else p.delta_up)
             else:
-                value_text = "暂无 5H 数据"
+                value_text = f"{grp_tag}暂无数据"
 
         # 排版几何参数
         top_row_y = round(1.2 * scale_h, 2)
@@ -1299,25 +1831,48 @@ class TopBarHud(QWidget):
         win: Optional[TargetWindowInfo] = None
         fg_is_self = False
         if fast and self._tracked_hwnd:
-            win, fg_is_self = inspect_antigravity_window_fast(
+            win, fg_is_self = inspect_target_window_fast(
                 self._tracked_hwnd,
                 self._own_pid,
                 exclude_phys_rect=excl,
                 sample_color=False,
                 check_occlusion=(not self._host_movesize_active),
+                follow_mode=self.config.follow_mode,
+                brave_keywords=self.config.brave_title_keywords,
             )
         if win is None:
-            win, fg_is_self = find_antigravity_window(
+            win, fg_is_self = find_target_window(
                 self._own_pid,
                 exclude_phys_rect=excl,
                 sample_color=need_sample_color,
                 preferred_hwnd=self._tracked_hwnd,
+                follow_mode=self.config.follow_mode,
+                brave_keywords=self.config.brave_title_keywords,
             )
 
         new_hwnd = win.hwnd if win else 0
-        if new_hwnd != self._tracked_hwnd:
+        hwnd_changed = new_hwnd != self._tracked_hwnd
+        if hwnd_changed:
             self._tracked_hwnd = new_hwnd
             self.target_window_changed.emit(new_hwnd)
+
+        if win is not None:
+            plat_changed = win.platform_id != self.active_platform
+            host_changed = win.host_kind != self.active_host_kind
+            if plat_changed or host_changed:
+                self.active_platform = win.platform_id
+                self.active_host_kind = win.host_kind
+                if plat_changed:
+                    self._manual_view_platform = None
+                    self._sample_filter = ThemeSampleFilter(confirm_frames=2)
+                    self._sampled_hex = None
+                    self._apply_active_snapshot_to_gauges()
+                    self.platform_changed.emit(win.platform_id)
+                if self.detail.isVisible():
+                    self._render_detail()
+            elif hwnd_changed:
+                self._sample_filter = ThemeSampleFilter(confirm_frames=2)
+                self._sampled_hex = None
 
         # 防闪白主题采样滤波
         if win and win.sampled_bg_hex:
@@ -1325,21 +1880,15 @@ class TopBarHud(QWidget):
         if self._sync_palette():
             self.update()
             if self.detail.isVisible():
-                self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
+                self._render_detail()
 
-        if self.config.only_with_antigravity:
-            detail_active = self.detail.isVisible() and self.detail.isActiveWindow()
-            win_visible_unoccluded = bool(
-                win
-                and not win.is_minimized
-                and (win.is_foreground or fg_is_self or detail_active or not win.is_top_occluded)
-            )
-            if not win_visible_unoccluded:
-                if self.isVisible():
-                    self.hide()
-                if self.detail.isVisible() and not self.config.detail_pinned:
-                    self.detail.hide()
-                return
+        detail_active = self.detail.isVisible() and (self.detail.isActiveWindow() or self.detail._modal_open)
+        if not should_show_hud_for_window(win, self.config.follow_mode, fg_is_self, detail_active):
+            if self.isVisible():
+                self.hide()
+            if self.detail.isVisible() and not self.config.detail_pinned and not self.detail._modal_open:
+                self.detail.hide()
+            return
 
         was_hidden = not self.isVisible()
         if was_hidden:
@@ -1449,7 +1998,7 @@ class TopBarHud(QWidget):
         if self.detail.isVisible():
             self.detail.hide()
         else:
-            self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
+            self._render_detail()
             pos = self._compute_detail_pos()
             self.detail.show_animated(pos)
 
@@ -1470,7 +2019,7 @@ class TopBarHud(QWidget):
         self.config.save()
         self.update_dock_position(fast=False, force_animate=True, force_pulse=True)
         if self.detail.isVisible():
-            self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
+            self._render_detail()
 
     def toggle_dock_mode(self) -> None:
         if self.config.dock_mode == "dock":
@@ -1482,14 +2031,14 @@ class TopBarHud(QWidget):
             self.snap_to_dock()
             return
         if self.detail.isVisible():
-            self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
+            self._render_detail()
 
     def toggle_scope(self) -> None:
-        self.config.only_with_antigravity = not self.config.only_with_antigravity
+        self.config.cycle_follow_mode()
         self.config.save()
         self.update_dock_position()
         if self.detail.isVisible():
-            self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
+            self._render_detail()
 
     def cycle_theme(self) -> None:
         order = ["auto", "dark", "light"]
@@ -1504,7 +2053,7 @@ class TopBarHud(QWidget):
         self.config.refresh_seconds = order[(order.index(cur) + 1) % len(order)]
         self.config.save()
         if self.detail.isVisible():
-            self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
+            self._render_detail()
 
     def toggle_autostart(self) -> None:
         target = not self.config.autostart
@@ -1512,13 +2061,13 @@ class TopBarHud(QWidget):
             self.config.autostart = target
             self.config.save()
         if self.detail.isVisible():
-            self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
+            self._render_detail()
 
     def toggle_pin(self) -> None:
         self.config.detail_pinned = not self.config.detail_pinned
         self.config.save()
         if self.detail.isVisible():
-            self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
+            self._render_detail()
 
     def enterEvent(self, _event: object) -> None:
         self._hovered = True
@@ -1604,7 +2153,7 @@ class TopBarHud(QWidget):
                     self.config.save()
                     self._apply_geometry(QRect(self.x(), self.y(), HUD_WIDTH, HUD_HEIGHT), animate=True, pulse=False)
                 if self.detail.isVisible():
-                    self.detail.render(self.snapshot, self.config, self.palette, refreshing=self.refreshing)
+                    self._render_detail()
             else:
                 self.toggle_detail()
             event.accept()
@@ -1626,21 +2175,19 @@ class TopBarHud(QWidget):
         menu.addSeparator()
 
         act_snap = QAction(
-            "✓ 居中磁吸反重力顶栏" if self.config.dock_mode == "dock" else "◎ 居中磁吸回反重力顶栏",
+            "✓ 居中磁吸宿主顶栏" if self.config.dock_mode == "dock" else "◎ 居中磁吸回窗口顶栏",
             self,
         )
         act_snap.triggered.connect(self.snap_to_dock)
         menu.addAction(act_snap)
 
-        act_scope = QAction(
-            "✓ 仅在反重力窗口显示" if self.config.only_with_antigravity else "◐ 切换为仅随反重力显示",
-            self,
-        )
+        mode_txt = FOLLOW_MODE_LABELS.get(self.config.follow_mode, "◈ 跟随全部 AI")
+        act_scope = QAction(f"切换跟随模式（当前: {mode_txt}）", self)
         act_scope.triggered.connect(self.toggle_scope)
         menu.addAction(act_scope)
 
-        theme_names = {"auto": "自动跟随反重力", "dark": "固定深色", "light": "固定浅色"}
-        act_theme = QAction(f"◑ 主题: {theme_names.get(self.config.theme, '自动跟随反重力')}", self)
+        theme_names = {"auto": "自动跟随窗口", "dark": "固定深色", "light": "固定浅色"}
+        act_theme = QAction(f"◑ 主题: {theme_names.get(self.config.theme, '自动跟随窗口')}", self)
         act_theme.triggered.connect(self.cycle_theme)
         menu.addAction(act_theme)
 

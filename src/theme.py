@@ -300,14 +300,18 @@ def _build_light_from_host(host_hex: str) -> ThemePalette:
     )
 
 
-def resolve_palette(theme_setting: str, sampled_hex: Optional[str] = None) -> ThemePalette:
+def resolve_palette(
+    theme_setting: str,
+    sampled_hex: Optional[str] = None,
+    allow_host_file: bool = True,
+) -> ThemePalette:
     if theme_setting == "dark":
         return DARK_PALETTE
     if theme_setting == "light":
         return LIGHT_PALETTE
 
-    # auto 模式：优先使用宿主 app_storage.json 权威表面色或经过滤波的实时采样色，最后回退 OS 主题
-    host_hex = sampled_hex or read_host_surface_color()
+    # auto 模式：优先使用滤波后的实时采样色；Antigravity 宿主允许回退读取 app_storage.json，最后回退 OS 主题
+    host_hex = sampled_hex or (read_host_surface_color() if allow_host_file else None)
     if host_hex:
         try:
             lum = relative_luminance(host_hex)

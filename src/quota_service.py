@@ -102,6 +102,11 @@ class QuotaSnapshot:
     agy_path: str = ""
     stale: bool = False
     consecutive_failures: int = 0
+    platform_id: str = "antigravity"
+    provider_name: str = "Antigravity"
+    is_estimated: bool = False
+    needs_config: bool = False
+    hint: str = ""
 
     def find_primary_group(self, keyword: str = "gemini") -> Optional[QuotaGroup]:
         kw = keyword.lower().strip()

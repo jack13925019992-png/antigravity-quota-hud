@@ -1,15 +1,16 @@
-"""跨平台窗口融合吸附探测、顶栏遮挡判定与实时事件追踪引擎（Windows Win32/GDI + macOS Quartz/AppKit）"""
+"""跨平台多目标窗口融合吸附探测、Brave 标题匹配、顶栏遮挡判定与实时事件追踪引擎（Windows Win32 + macOS Quartz/AppKit）"""
 from __future__ import annotations
 
 import os
+import re
 import sys
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 
 @dataclass
 class TargetWindowInfo:
-    """被吸附的 Antigravity 主窗口信息"""
+    """被吸附的目标 AI 宿主窗口信息"""
     left: int
     top: int
     right: int
@@ -27,6 +28,8 @@ class TargetWindowInfo:
     is_top_occluded: bool = False
     monitor_rect: Optional[tuple[int, int, int, int]] = None
     work_rect: Optional[tuple[int, int, int, int]] = None
+    platform_id: str = "antigravity"  # "antigravity" | "claude" | "chatgpt"
+    host_kind: str = "desktop"        # "desktop" | "brave"
 
     @property
     def width(self) -> int:
@@ -39,6 +42,115 @@ class TargetWindowInfo:
 
 TARGET_PROC_NAMES_WIN = {"antigravity.exe", "antigravity ide.exe"}
 TARGET_APP_NAMES_MAC = {"antigravity", "antigravity ide"}
+
+CLAUDE_PROC_NAMES_WIN = {"claude.exe"}
+CLAUDE_APP_NAMES_MAC = {"claude"}
+CLAUDE_BUNDLE_IDS_MAC = {"com.anthropic.claudefordesktop"}
+
+CHATGPT_PROC_NAMES_WIN = {"chatgpt.exe"}
+CHATGPT_APP_NAMES_MAC = {"chatgpt"}
+CHATGPT_BUNDLE_IDS_MAC = {"com.openai.chat"}
+
+BRAVE_PROC_NAMES_WIN = {"brave.exe"}
+BRAVE_APP_NAMES_MAC = {"brave browser", "brave browser beta", "brave browser nightly"}
+BRAVE_BUNDLE_PREFIXES_MAC = ("com.brave.browser",)
+
+DEFAULT_BRAVE_TITLE_KEYWORDS: dict[str, list[str]] = {
+    "claude": ["claude"],
+    "chatgpt": ["chatgpt"],
+}
+
+
+def match_brave_title(
+    title: str,
+    brave_keywords: Optional[dict[str, list[str]]] = None,
+) -> Optional[str]:
+    """根据 Brave 窗口标题判断当前激活标签页所属 AI 平台（取最靠右匹配以降低标题互提误判）"""
+    low = (title or "").strip().lower()
+    if not low:
+        return None
+    kw_map = brave_keywords or DEFAULT_BRAVE_TITLE_KEYWORDS
+    best_pos = -1
+    best_platform: Optional[str] = None
+
+    for pid in ("claude", "chatgpt"):
+        keywords = kw_map.get(pid) or DEFAULT_BRAVE_TITLE_KEYWORDS.get(pid, [])
+        for raw_kw in keywords:
+            kw = str(raw_kw).strip().lower()
+            if not kw:
+                continue
+            if all(ord(ch) < 128 for ch in kw):
+                pattern = rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])"
+                pos = -1
+                for m in re.finditer(pattern, low):
+                    pos = m.start()
+            else:
+                pos = low.rfind(kw)
+            if pos > best_pos:
+                best_pos = pos
+                best_platform = pid
+
+    return best_platform
+
+
+def classify_target_window(
+    process_name: str,
+    title: str = "",
+    follow_mode: str = "all_ai",
+    platform_name: Optional[str] = None,
+    bundle_id: str = "",
+    brave_keywords: Optional[dict[str, list[str]]] = None,
+) -> Optional[tuple[str, str]]:
+    """跨平台统一窗口分类器，返回 (platform_id, host_kind) 或 None"""
+    plat = platform_name or sys.platform
+    proc = (process_name or "").strip().lower()
+    bid = (bundle_id or "").strip().lower()
+
+    if plat == "win32":
+        if proc in TARGET_PROC_NAMES_WIN:
+            return ("antigravity", "desktop")
+        if follow_mode == "antigravity_only":
+            return None
+        if proc in CLAUDE_PROC_NAMES_WIN:
+            return ("claude", "desktop")
+        if proc in CHATGPT_PROC_NAMES_WIN:
+            return ("chatgpt", "desktop")
+        if proc in BRAVE_PROC_NAMES_WIN:
+            matched = match_brave_title(title, brave_keywords)
+            if matched:
+                return (matched, "brave")
+        return None
+
+    # macOS 及类 Unix 识别规则
+    if proc in TARGET_APP_NAMES_MAC:
+        return ("antigravity", "desktop")
+    if follow_mode == "antigravity_only":
+        return None
+    if proc in CLAUDE_APP_NAMES_MAC or bid in CLAUDE_BUNDLE_IDS_MAC:
+        return ("claude", "desktop")
+    if proc in CHATGPT_APP_NAMES_MAC or bid in CHATGPT_BUNDLE_IDS_MAC:
+        return ("chatgpt", "desktop")
+    if proc in BRAVE_APP_NAMES_MAC or any(bid.startswith(p) for p in BRAVE_BUNDLE_PREFIXES_MAC):
+        matched = match_brave_title(title, brave_keywords)
+        if matched:
+            return (matched, "brave")
+    return None
+
+
+def should_show_hud_for_window(
+    win: Optional[TargetWindowInfo],
+    follow_mode: str,
+    fg_is_self: bool,
+    detail_active: bool,
+) -> bool:
+    """根据三态跟随模式决定当前胶囊是否应该显示"""
+    if follow_mode == "always":
+        return True
+    if win is None or win.is_minimized:
+        return False
+    if follow_mode == "all_ai":
+        return bool(win.is_foreground or fg_is_self or detail_active)
+    return bool(win.is_foreground or fg_is_self or detail_active or not win.is_top_occluded)
 
 
 def is_topbar_occluded_by_rects(
@@ -106,6 +218,134 @@ def classify_window_expansion(
     return is_max, is_fs
 
 
+def select_macos_target_window(
+    win_list: list[dict[str, Any]],
+    active_pid: int,
+    active_bundle_id: str,
+    own_pid: int,
+    follow_mode: str = "all_ai",
+    preferred_hwnd: int = 0,
+    brave_keywords: Optional[dict[str, list[str]]] = None,
+    screen_rect_fn: Optional[
+        Callable[[int, int], tuple[Optional[tuple[int, int, int, int]], Optional[tuple[int, int, int, int]]]]
+    ] = None,
+) -> tuple[Optional[TargetWindowInfo], bool]:
+    """macOS 端 Z-order 窗口列表统一筛选器（抽离为纯函数以支持双端全量单元测试）"""
+    fg_is_self = active_pid == own_pid and active_pid > 0
+    candidates: list[TargetWindowInfo] = []
+    higher_rects: list[tuple[int, int, int, int]] = []
+    seen_active_main = False
+
+    def _build_info(
+        w: dict[str, Any],
+        pid: int,
+        owner: str,
+        title: str,
+        rect: tuple[int, int, int, int],
+        classified: tuple[str, str],
+        is_fg: bool,
+    ) -> TargetWindowInfo:
+        x, y, r, b = rect
+        width = r - x
+        height = b - y
+        mon_rect, work_rect = (
+            screen_rect_fn(x + width // 2, y + height // 2) if screen_rect_fn else (None, None)
+        )
+        is_max, is_fs = classify_window_expansion(rect, mon_rect, work_rect, False)
+        is_occluded = False if is_fg else is_topbar_occluded_by_rects(rect, higher_rects)
+        return TargetWindowInfo(
+            left=x,
+            top=y,
+            right=r,
+            bottom=b,
+            title=title or owner,
+            process_name=owner,
+            is_foreground=is_fg,
+            is_minimized=False,
+            hwnd=int(w.get("kCGWindowNumber") or 0),
+            is_physical_px=False,
+            is_maximized=is_max,
+            is_fullscreen=is_fs,
+            is_top_occluded=is_occluded,
+            monitor_rect=mon_rect,
+            work_rect=work_rect,
+            platform_id=classified[0],
+            host_kind=classified[1],
+        )
+
+    for w in win_list:
+        layer = int(w.get("kCGWindowLayer") or 0)
+        if layer != 0:
+            continue
+        alpha = float(w.get("kCGWindowAlpha", 1.0))
+        if alpha < 0.15:
+            continue
+        bounds = w.get("kCGWindowBounds") or {}
+        x = int(bounds.get("X", 0))
+        y = int(bounds.get("Y", 0))
+        width = int(bounds.get("Width", 0))
+        height = int(bounds.get("Height", 0))
+        if width < 24 or height < 24:
+            continue
+
+        pid = int(w.get("kCGWindowOwnerPID") or 0)
+        owner = str(w.get("kCGWindowOwnerName") or "").lower()
+        title = str(w.get("kCGWindowName") or "")
+        win_num = int(w.get("kCGWindowNumber") or 0)
+        rect = (x, y, x + width, y + height)
+
+        is_fg_window = False
+        if pid == active_pid and pid > 0 and width >= 420 and height >= 260 and not seen_active_main:
+            seen_active_main = True
+            is_fg_window = True
+
+        bid = active_bundle_id if pid == active_pid else ""
+        classified = (
+            classify_target_window(
+                owner,
+                title=title,
+                follow_mode=follow_mode,
+                platform_name="darwin",
+                bundle_id=bid,
+                brave_keywords=brave_keywords,
+            )
+            if (width >= 420 and height >= 260)
+            else None
+        )
+
+        # all_ai 模式下：若当前前台不是本 HUD，只跟踪最前方的活跃窗口，切到无关软件/普通标签立刻隐藏
+        if follow_mode == "all_ai" and not fg_is_self:
+            if is_fg_window:
+                if classified is not None:
+                    return _build_info(w, pid, owner, title, rect, classified, True), False
+                return None, False
+        elif classified is not None:
+            candidates.append(_build_info(w, pid, owner, title, rect, classified, is_fg_window))
+
+        if pid != own_pid and pid != 0:
+            higher_rects.append(rect)
+
+    if not candidates:
+        return None, fg_is_self
+
+    if follow_mode == "all_ai" and fg_is_self and preferred_hwnd:
+        for c in candidates:
+            if c.hwnd == preferred_hwnd:
+                return c, True
+
+    candidates.sort(
+        key=lambda w: (
+            1 if w.is_foreground else 0,
+            0 if w.is_top_occluded else 1,
+            1 if (preferred_hwnd and w.hwnd == preferred_hwnd) else 0,
+            1 if w.platform_id == "antigravity" else 0,
+            w.width * w.height,
+        ),
+        reverse=True,
+    )
+    return candidates[0], fg_is_self
+
+
 if sys.platform == "win32":
     import ctypes
     from ctypes import wintypes
@@ -133,6 +373,7 @@ if sys.platform == "win32":
     EVENT_SYSTEM_MINIMIZESTART = 0x0016
     EVENT_SYSTEM_MINIMIZEEND = 0x0017
     EVENT_OBJECT_LOCATIONCHANGE = 0x800B
+    EVENT_OBJECT_NAMECHANGE = 0x800C
     OBJID_WINDOW = 0
     WINEVENT_OUTOFCONTEXT = 0x0000
     WINEVENT_SKIPOWNPROCESS = 0x0002
@@ -209,6 +450,9 @@ if sys.platform == "win32":
         _get_window_long = _user32.GetWindowLongW
         _get_window_long.argtypes = [wintypes.HWND, ctypes.c_int]
         _get_window_long.restype = wintypes.LONG
+
+    def has_screen_recording_permission() -> bool:
+        return True
 
     def _get_process_name_win(pid: int) -> str:
         handle = _kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
@@ -301,7 +545,6 @@ if sys.platform == "win32":
                             hw = hr[2] - hr[0]
                             hh = hr[3] - hr[1]
                             if hw >= 24 and hh >= 24:
-                                # 跳过无标题的隐形系统工具窗，保留真实应用弹窗/主窗
                                 if (ex_style & WS_EX_TOOLWINDOW) and not _get_window_title_win(cur_int):
                                     pass
                                 else:
@@ -336,7 +579,6 @@ if sys.platform == "win32":
                 r = colorref & 0xFF
                 g = (colorref >> 8) & 0xFF
                 b = (colorref >> 16) & 0xFF
-                # 过滤高饱和彩色图标/按钮，仅接受低饱和顶栏表面底色
                 if max(r, g, b) - min(r, g, b) > 28:
                     continue
                 return f"#{r:02X}{g:02X}{b:02X}"
@@ -349,6 +591,9 @@ if sys.platform == "win32":
         pname: str,
         fg_hwnd: int,
         own_pid: int,
+        title: Optional[str] = None,
+        platform_id: str = "antigravity",
+        host_kind: str = "desktop",
         exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
         sample_color: bool = False,
         check_occlusion: bool = True,
@@ -375,12 +620,13 @@ if sys.platform == "win32":
         if check_occlusion and not is_min and not is_fg:
             is_occluded = _is_window_top_occluded_win(hwnd, (left, top, right, bottom), own_pid)
 
+        win_title = title if title is not None else _get_window_title_win(hwnd)
         info = TargetWindowInfo(
             left=left,
             top=top,
             right=right,
             bottom=bottom,
-            title=_get_window_title_win(hwnd),
+            title=win_title,
             process_name=pname,
             is_foreground=is_fg,
             is_minimized=is_min,
@@ -391,6 +637,8 @@ if sys.platform == "win32":
             is_top_occluded=is_occluded,
             monitor_rect=mon_rect,
             work_rect=work_rect,
+            platform_id=platform_id,
+            host_kind=host_kind,
         )
         if sample_color and not is_min and not is_occluded:
             info.sampled_bg_hex = _sample_topbar_pixel_win(
@@ -398,14 +646,59 @@ if sys.platform == "win32":
             )
         return info
 
-    def inspect_antigravity_window_fast(
+    def _inspect_hwnd_classified_win(
+        hwnd: int,
+        fg_hwnd: int,
+        own_pid: int,
+        follow_mode: str,
+        brave_keywords: Optional[dict[str, list[str]]],
+        exclude_phys_rect: Optional[tuple[int, int, int, int]],
+        sample_color: bool,
+        check_occlusion: bool,
+    ) -> Optional[TargetWindowInfo]:
+        if not hwnd or not _user32.IsWindow(wintypes.HWND(hwnd)):
+            return None
+        pid_val = wintypes.DWORD(0)
+        _user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid_val))
+        pid = int(pid_val.value)
+        if pid == 0 or pid == own_pid:
+            return None
+        pname = _get_process_name_win(pid)
+        if not pname:
+            return None
+        title = _get_window_title_win(hwnd)
+        classified = classify_target_window(
+            pname,
+            title=title,
+            follow_mode=follow_mode,
+            platform_name="win32",
+            brave_keywords=brave_keywords,
+        )
+        if classified is None:
+            return None
+        return _build_win_info(
+            hwnd,
+            pname,
+            fg_hwnd,
+            own_pid,
+            title=title,
+            platform_id=classified[0],
+            host_kind=classified[1],
+            exclude_phys_rect=exclude_phys_rect,
+            sample_color=sample_color,
+            check_occlusion=check_occlusion,
+        )
+
+    def inspect_target_window_fast(
         hwnd: int,
         own_pid: int,
         exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
         sample_color: bool = False,
         check_occlusion: bool = True,
+        follow_mode: str = "all_ai",
+        brave_keywords: Optional[dict[str, list[str]]] = None,
     ) -> tuple[Optional[TargetWindowInfo], bool]:
-        """已知句柄的 O(1) 极速窗口状态查询（窗口拖动/缩放每帧零卡顿同步）"""
+        """已知句柄的 O(1) 极速窗口状态查询（支持多目标与 Brave 标签页标题复检）"""
         fg_hwnd = int(_user32.GetForegroundWindow() or 0)
         fg_pid_val = wintypes.DWORD(0)
         if fg_hwnd:
@@ -413,57 +706,83 @@ if sys.platform == "win32":
         fg_pid = int(fg_pid_val.value)
         fg_is_self = fg_pid == own_pid
 
-        # 如果前台已切换到另一个 Antigravity 窗口，立即切换追踪目标
-        if fg_hwnd and fg_hwnd != hwnd and not fg_is_self and fg_pid != 0:
-            fg_pname = _get_process_name_win(fg_pid)
-            if fg_pname in TARGET_PROC_NAMES_WIN:
-                fg_info = _build_win_info(
-                    fg_hwnd,
-                    fg_pname,
-                    fg_hwnd,
-                    own_pid,
-                    exclude_phys_rect=exclude_phys_rect,
-                    sample_color=sample_color,
-                    check_occlusion=check_occlusion,
-                )
-                if fg_info is not None:
-                    return fg_info, fg_is_self
+        if fg_hwnd and not fg_is_self and fg_pid != 0:
+            fg_info = _inspect_hwnd_classified_win(
+                fg_hwnd,
+                fg_hwnd,
+                own_pid,
+                follow_mode=follow_mode,
+                brave_keywords=brave_keywords,
+                exclude_phys_rect=exclude_phys_rect,
+                sample_color=sample_color,
+                check_occlusion=check_occlusion,
+            )
+            if fg_info is not None:
+                return fg_info, fg_is_self
+            if follow_mode == "all_ai":
+                return None, fg_is_self
 
-        if not hwnd or not _user32.IsWindow(wintypes.HWND(hwnd)):
+        if not hwnd:
             return None, fg_is_self
 
-        pid_val = wintypes.DWORD(0)
-        _user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid_val))
-        pid = int(pid_val.value)
-        if pid == 0 or pid == own_pid:
-            return None, fg_is_self
-        pname = _get_process_name_win(pid)
-        if pname not in TARGET_PROC_NAMES_WIN:
-            return None, fg_is_self
-
-        info = _build_win_info(
+        info = _inspect_hwnd_classified_win(
             hwnd,
-            pname,
             fg_hwnd,
             own_pid,
+            follow_mode=follow_mode,
+            brave_keywords=brave_keywords,
             exclude_phys_rect=exclude_phys_rect,
             sample_color=sample_color,
             check_occlusion=check_occlusion,
         )
         return info, fg_is_self
 
-    def find_antigravity_window(
+    def find_target_window(
         own_pid: int,
         exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
         sample_color: bool = False,
         preferred_hwnd: int = 0,
+        follow_mode: str = "all_ai",
+        brave_keywords: Optional[dict[str, list[str]]] = None,
     ) -> tuple[Optional[TargetWindowInfo], bool]:
-        """返回 (最佳 Antigravity 窗口信息, 当前前台是否为自身 HUD 进程)"""
+        """返回 (最佳目标 AI 窗口信息, 当前前台是否为自身 HUD 进程)"""
         fg_hwnd = int(_user32.GetForegroundWindow() or 0)
         fg_pid_val = wintypes.DWORD(0)
         if fg_hwnd:
             _user32.GetWindowThreadProcessId(wintypes.HWND(fg_hwnd), ctypes.byref(fg_pid_val))
-        fg_is_self = int(fg_pid_val.value) == own_pid
+        fg_pid = int(fg_pid_val.value)
+        fg_is_self = fg_pid == own_pid
+
+        # all_ai 模式下：若当前前台非本 HUD，直接根据前台窗口精确判定，切到普通软件/普通网页立即隐匿
+        if follow_mode == "all_ai" and not fg_is_self:
+            if not fg_hwnd or fg_pid == 0:
+                return None, False
+            fg_info = _inspect_hwnd_classified_win(
+                fg_hwnd,
+                fg_hwnd,
+                own_pid,
+                follow_mode=follow_mode,
+                brave_keywords=brave_keywords,
+                exclude_phys_rect=exclude_phys_rect,
+                sample_color=sample_color,
+                check_occlusion=False,
+            )
+            return fg_info, False
+
+        # 用户点击胶囊/详表时保持之前吸附的目标窗口
+        if follow_mode == "all_ai" and fg_is_self and preferred_hwnd:
+            pref_info = _inspect_hwnd_classified_win(
+                preferred_hwnd,
+                fg_hwnd,
+                own_pid,
+                follow_mode=follow_mode,
+                brave_keywords=brave_keywords,
+                exclude_phys_rect=exclude_phys_rect,
+                sample_color=sample_color,
+                check_occlusion=True,
+            )
+            if pref_info is not None:
+                return pref_info, True
 
         candidates: list[TargetWindowInfo] = []
 
@@ -477,7 +796,17 @@ if sys.platform == "win32":
                 return True
 
             pname = _get_process_name_win(pid)
-            if pname not in TARGET_PROC_NAMES_WIN:
+            if not pname:
+                return True
+            title = _get_window_title_win(int(hwnd))
+            classified = classify_target_window(
+                pname,
+                title=title,
+                follow_mode=follow_mode,
+                platform_name="win32",
+                brave_keywords=brave_keywords,
+            )
+            if classified is None:
                 return True
 
             info = _build_win_info(
@@ -485,6 +814,9 @@ if sys.platform == "win32":
                 pname,
                 fg_hwnd,
                 own_pid,
+                title=title,
+                platform_id=classified[0],
+                host_kind=classified[1],
                 exclude_phys_rect=None,
                 sample_color=False,
                 check_occlusion=True,
@@ -504,7 +836,7 @@ if sys.platform == "win32":
                 0 if w.is_minimized else 1,
                 0 if w.is_top_occluded else 1,
                 1 if (preferred_hwnd and w.hwnd == preferred_hwnd) else 0,
-                1 if w.process_name == "antigravity.exe" else 0,
+                1 if w.platform_id == "antigravity" else 0,
                 w.width * w.height,
             ),
             reverse=True,
@@ -516,8 +848,38 @@ if sys.platform == "win32":
             )
         return best, fg_is_self
 
+    def find_antigravity_window(
+        own_pid: int,
+        exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
+        sample_color: bool = False,
+        preferred_hwnd: int = 0,
+    ) -> tuple[Optional[TargetWindowInfo], bool]:
+        return find_target_window(
+            own_pid,
+            exclude_phys_rect=exclude_phys_rect,
+            sample_color=sample_color,
+            preferred_hwnd=preferred_hwnd,
+            follow_mode="antigravity_only",
+        )
+
+    def inspect_antigravity_window_fast(
+        hwnd: int,
+        own_pid: int,
+        exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
+        sample_color: bool = False,
+        check_occlusion: bool = True,
+    ) -> tuple[Optional[TargetWindowInfo], bool]:
+        return inspect_target_window_fast(
+            hwnd,
+            own_pid,
+            exclude_phys_rect=exclude_phys_rect,
+            sample_color=sample_color,
+            check_occlusion=check_occlusion,
+            follow_mode="antigravity_only",
+        )
+
     class NativeWindowTracker:
-        """Windows 零延迟 WinEvent 实时窗口移动/缩放/前后台监听器"""
+        """Windows 零延迟 WinEvent 实时窗口移动/缩放/前后台/标题变更监听器"""
 
         def __init__(self) -> None:
             self._hooks: list[int] = []
@@ -551,6 +913,13 @@ if sys.platform == "win32":
                     if not hwnd_int or (self._target_hwnd and hwnd_int != self._target_hwnd):
                         return
                     cb("location", hwnd_int)
+                elif event == EVENT_OBJECT_NAMECHANGE:
+                    if id_object != OBJID_WINDOW or id_child != 0 or not hwnd_int:
+                        return
+                    fg_now = int(_user32.GetForegroundWindow() or 0)
+                    if hwnd_int != self._target_hwnd and hwnd_int != fg_now:
+                        return
+                    cb("title", hwnd_int)
                 elif event == EVENT_SYSTEM_MOVESIZESTART:
                     if hwnd_int and (not self._target_hwnd or hwnd_int == self._target_hwnd):
                         cb("movesize_start", hwnd_int)
@@ -565,6 +934,7 @@ if sys.platform == "win32":
             ranges = (
                 (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND),
                 (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+                (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
             )
             for ev_min, ev_max in ranges:
                 h = _user32.SetWinEventHook(ev_min, ev_max, 0, self._cb_ref, 0, 0, flags)
@@ -588,6 +958,18 @@ if sys.platform == "win32":
 
 
 elif sys.platform == "darwin":
+    def has_screen_recording_permission() -> bool:
+        """探测 macOS 是否已授予屏幕录制权限（用于读取 Brave 等外部窗口标题）"""
+        try:
+            import Quartz
+
+            fn = getattr(Quartz, "CGPreflightScreenCaptureAccess", None)
+            if callable(fn):
+                return bool(fn())
+            return True
+        except Exception:
+            return True
+
     def _get_macos_screen_rects(
         cx: int, cy: int
     ) -> tuple[Optional[tuple[int, int, int, int]], Optional[tuple[int, int, int, int]]]:
@@ -624,13 +1006,15 @@ elif sys.platform == "darwin":
         except Exception:
             return None, None
 
-    def find_antigravity_window(
+    def find_target_window(
         own_pid: int,
         exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
         sample_color: bool = False,
         preferred_hwnd: int = 0,
+        follow_mode: str = "all_ai",
+        brave_keywords: Optional[dict[str, list[str]]] = None,
     ) -> tuple[Optional[TargetWindowInfo], bool]:
-        """macOS 端使用 Quartz / AppKit 探测 Antigravity 主窗口、全屏态及 Z-order 遮挡（缺 pyobjc 优雅降级）"""
+        """macOS 端使用 Quartz / AppKit 探测多目标 AI 窗口、Brave 标题及全屏/遮挡态"""
         try:
             from AppKit import NSWorkspace
             import Quartz
@@ -639,74 +1023,52 @@ elif sys.platform == "darwin":
 
         active_app = NSWorkspace.sharedWorkspace().frontmostApplication()
         active_pid = int(active_app.processIdentifier()) if active_app else -1
-        fg_is_self = active_pid == own_pid
+        active_bundle = str(active_app.bundleIdentifier() or "") if active_app else ""
 
         opts = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
         win_list = list(Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID) or [])
-
-        candidates: list[TargetWindowInfo] = []
-        higher_rects: list[tuple[int, int, int, int]] = []
-
-        for w in win_list:
-            layer = int(w.get("kCGWindowLayer") or 0)
-            if layer != 0:
-                continue
-            alpha = float(w.get("kCGWindowAlpha", 1.0))
-            if alpha < 0.15:
-                continue
-            bounds = w.get("kCGWindowBounds") or {}
-            x = int(bounds.get("X", 0))
-            y = int(bounds.get("Y", 0))
-            width = int(bounds.get("Width", 0))
-            height = int(bounds.get("Height", 0))
-            if width < 24 or height < 24:
-                continue
-
-            pid = int(w.get("kCGWindowOwnerPID") or 0)
-            owner = str(w.get("kCGWindowOwnerName") or "").lower()
-            rect = (x, y, x + width, y + height)
-
-            if owner in TARGET_APP_NAMES_MAC and width >= 420 and height >= 260:
-                mon_rect, work_rect = _get_macos_screen_rects(x + width // 2, y + height // 2)
-                is_max, is_fs = classify_window_expansion(rect, mon_rect, work_rect, False)
-                is_fg = pid == active_pid
-                is_occluded = False if is_fg else is_topbar_occluded_by_rects(rect, higher_rects)
-                candidates.append(
-                    TargetWindowInfo(
-                        left=x,
-                        top=y,
-                        right=x + width,
-                        bottom=y + height,
-                        title=str(w.get("kCGWindowName") or owner),
-                        process_name=owner,
-                        is_foreground=is_fg,
-                        is_minimized=False,
-                        hwnd=int(w.get("kCGWindowNumber") or 0),
-                        is_physical_px=False,
-                        is_maximized=is_max,
-                        is_fullscreen=is_fs,
-                        is_top_occluded=is_occluded,
-                        monitor_rect=mon_rect,
-                        work_rect=work_rect,
-                    )
-                )
-
-            if pid != own_pid and pid != 0:
-                higher_rects.append(rect)
-
-        if not candidates:
-            return None, fg_is_self
-
-        candidates.sort(
-            key=lambda w: (
-                1 if w.is_foreground else 0,
-                0 if w.is_top_occluded else 1,
-                1 if (preferred_hwnd and w.hwnd == preferred_hwnd) else 0,
-                w.width * w.height,
-            ),
-            reverse=True,
+        return select_macos_target_window(
+            win_list=win_list,
+            active_pid=active_pid,
+            active_bundle_id=active_bundle,
+            own_pid=own_pid,
+            follow_mode=follow_mode,
+            preferred_hwnd=preferred_hwnd,
+            brave_keywords=brave_keywords,
+            screen_rect_fn=_get_macos_screen_rects,
         )
-        return candidates[0], fg_is_self
+
+    def inspect_target_window_fast(
+        hwnd: int,
+        own_pid: int,
+        exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
+        sample_color: bool = False,
+        check_occlusion: bool = True,
+        follow_mode: str = "all_ai",
+        brave_keywords: Optional[dict[str, list[str]]] = None,
+    ) -> tuple[Optional[TargetWindowInfo], bool]:
+        return find_target_window(
+            own_pid,
+            exclude_phys_rect=exclude_phys_rect,
+            sample_color=sample_color,
+            preferred_hwnd=hwnd,
+            follow_mode=follow_mode,
+            brave_keywords=brave_keywords,
+        )
+
+    def find_antigravity_window(
+        own_pid: int,
+        exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
+        sample_color: bool = False,
+        preferred_hwnd: int = 0,
+    ) -> tuple[Optional[TargetWindowInfo], bool]:
+        return find_target_window(
+            own_pid,
+            exclude_phys_rect=exclude_phys_rect,
+            sample_color=sample_color,
+            preferred_hwnd=preferred_hwnd,
+            follow_mode="antigravity_only",
+        )
 
     def inspect_antigravity_window_fast(
         hwnd: int,
@@ -715,27 +1077,60 @@ elif sys.platform == "darwin":
         sample_color: bool = False,
         check_occlusion: bool = True,
     ) -> tuple[Optional[TargetWindowInfo], bool]:
-        return find_antigravity_window(
+        return inspect_target_window_fast(
+            hwnd,
             own_pid,
             exclude_phys_rect=exclude_phys_rect,
             sample_color=sample_color,
-            preferred_hwnd=hwnd,
+            check_occlusion=check_occlusion,
+            follow_mode="antigravity_only",
         )
 
     class NativeWindowTracker:
-        """macOS 端追踪适配层（配合控制器动态帧率平滑追踪）"""
+        """macOS 端追踪适配层（前台应用切换通知 + 配合控制器自适应高刷巡检 Brave 标签页与窗口移动）"""
 
         def __init__(self) -> None:
             self._target_hwnd: int = 0
+            self._observer: Optional[object] = None
+            self._user_callback: Optional[Callable[[str, int], None]] = None
 
         def set_target_hwnd(self, hwnd: int) -> None:
             self._target_hwnd = int(hwnd or 0)
 
-        def start(self, _callback: Callable[[str, int], None]) -> bool:
+        def start(self, callback: Callable[[str, int], None]) -> bool:
+            self.stop()
+            self._user_callback = callback
+            try:
+                from AppKit import NSWorkspace, NSWorkspaceDidActivateApplicationNotification
+
+                nc = NSWorkspace.sharedWorkspace().notificationCenter()
+
+                def _on_activate(_note: object) -> None:
+                    cb = self._user_callback
+                    if cb is not None:
+                        cb("state", 0)
+
+                self._observer = nc.addObserverForName_object_queue_usingBlock_(
+                    NSWorkspaceDidActivateApplicationNotification,
+                    None,
+                    None,
+                    _on_activate,
+                )
+            except Exception:
+                self._observer = None
+            # 返回 False 以保留控制器 75ms/160ms 自适应巡检，确保同步捕捉 Brave 内部标签切换与拖拽
             return False
 
         def stop(self) -> None:
-            return None
+            if self._observer is not None:
+                try:
+                    from AppKit import NSWorkspace
+
+                    NSWorkspace.sharedWorkspace().notificationCenter().removeObserver_(self._observer)
+                except Exception:
+                    pass
+                self._observer = None
+            self._user_callback = None
 
     def configure_overlay_window(win_id: int) -> None:
         """macOS 下允许 HUD 悬浮窗跟随进入全屏 Space 并保持浮在顶栏之上"""
@@ -763,6 +1158,30 @@ elif sys.platform == "darwin":
 
 
 else:
+    def has_screen_recording_permission() -> bool:
+        return True
+
+    def find_target_window(
+        own_pid: int,
+        exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
+        sample_color: bool = False,
+        preferred_hwnd: int = 0,
+        follow_mode: str = "all_ai",
+        brave_keywords: Optional[dict[str, list[str]]] = None,
+    ) -> tuple[Optional[TargetWindowInfo], bool]:
+        return None, False
+
+    def inspect_target_window_fast(
+        hwnd: int,
+        own_pid: int,
+        exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
+        sample_color: bool = False,
+        check_occlusion: bool = True,
+        follow_mode: str = "all_ai",
+        brave_keywords: Optional[dict[str, list[str]]] = None,
+    ) -> tuple[Optional[TargetWindowInfo], bool]:
+        return None, False
+
     def find_antigravity_window(
         own_pid: int,
         exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,

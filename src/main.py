@@ -1,4 +1,4 @@
-"""Antigravity Quota HUD 应用入口与双环托盘/静默容错采集/实时磁吸事件调度"""
+"""Antigravity Quota HUD 应用入口与多平台调度/双环托盘/静默容错采集/实时磁吸引擎"""
 from __future__ import annotations
 
 import logging
@@ -13,9 +13,17 @@ from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from .config import HudConfig, get_log_path
-from .hud_window import TopBarHud
-from .quota_service import QuotaSnapshot, QuotaTracker
+from .config import FOLLOW_ALL_AI, HudConfig, get_log_path
+from .hud_window import FOLLOW_MODE_LABELS, PLATFORM_DISPLAY_NAMES, TopBarHud
+from .providers import (
+    BaseQuotaProvider,
+    ChatGPTProvider,
+    ClaudeProvider,
+    ProviderRegistry,
+    clear_claude_credentials,
+    save_claude_credentials,
+)
+from .quota_service import QuotaSnapshot
 from .theme import build_menu_stylesheet, gauge_colors, status_dot_color, weekly_gauge_colors
 from .window_dock import NativeWindowTracker
 
@@ -36,15 +44,17 @@ def _setup_logging() -> None:
 
 
 class FetchWorker(QObject):
-    finished = Signal(object)
+    finished = Signal(str, object, bool)
 
-    def __init__(self, tracker: QuotaTracker) -> None:
+    def __init__(self, provider: BaseQuotaProvider, platform_id: str, manual: bool) -> None:
         super().__init__()
-        self._tracker = tracker
+        self._provider = provider
+        self._platform_id = platform_id
+        self._manual = manual
 
     def run(self) -> None:
-        snap = self._tracker.fetch()
-        self.finished.emit(snap)
+        snap = self._provider.fetch(force=self._manual)
+        self.finished.emit(self._platform_id, snap, self._manual)
 
 
 def _draw_tray_icon(
@@ -132,22 +142,33 @@ class HudController(QObject):
         super().__init__()
         self.app = app
         self.config = HudConfig.load()
-        self.tracker = QuotaTracker()
+        self.registry = ProviderRegistry()
         self.hud = TopBarHud(self.config)
         self._win_tracker = NativeWindowTracker()
-        self._fetching = False
-        self._thread: Optional[QThread] = None
-        self._worker: Optional[FetchWorker] = None
-        self._alerted_level = 100
+        self._fetching_platforms: set[str] = set()
+        self._active_workers: dict[str, tuple[QThread, FetchWorker]] = {}
+        self._alerted_levels: dict[str, int] = {}
         self._pending_fast_sync = False
         self._pending_full_sync = False
         self._boost_until_ts = 0.0
+
+        # 预加载纯本地 ChatGPT 混合估算缓存，确保切换即可秒显
+        init_gpt = self.registry.get("chatgpt").fetch(force=False)
+        self.registry.set_snapshot("chatgpt", init_gpt)
+        self.hud.update_snapshot(init_gpt, platform_id="chatgpt")
 
         self.hud.request_refresh.connect(lambda: self.trigger_fetch(manual=False))
         self.hud.request_manual_refresh.connect(lambda: self.trigger_fetch(manual=True))
         self.hud.request_quit.connect(self.quit_app)
         self.hud.target_window_changed.connect(self._win_tracker.set_target_hwnd)
         self.hud.window_motion_detected.connect(self._boost_tracking_rate)
+        self.hud.platform_changed.connect(self._on_platform_changed)
+        self.hud.claude_config_updated.connect(self._on_claude_config_updated)
+        self.hud.claude_config_cleared.connect(self._on_claude_config_cleared)
+        self.hud.chatgpt_record_clicked.connect(self._on_chatgpt_record)
+        self.hud.chatgpt_rate_limit_clicked.connect(self._on_chatgpt_rate_limit)
+        self.hud.chatgpt_calibrated.connect(self._on_chatgpt_calibrated)
+        self.hud.chatgpt_reset_clicked.connect(self._on_chatgpt_reset)
 
         # 系统托盘（单色符号 + Apple Sequoia 圆角暗色菜单）
         self.tray = QSystemTrayIcon(_draw_tray_icon(None), self)
@@ -161,10 +182,10 @@ class HudController(QObject):
         self._act_show.triggered.connect(self.hud.toggle_detail)
         self._act_refresh = QAction("↻ 立即刷新算力", self)
         self._act_refresh.triggered.connect(lambda: self.trigger_fetch(manual=True))
-        self._act_snap = QAction("◎ 居中磁吸回反重力顶栏", self)
+        self._act_snap = QAction("◎ 居中磁吸回窗口顶栏", self)
         self._act_snap.triggered.connect(self.hud.snap_to_dock)
-        self._act_scope = QAction("◐ 切换仅随反重力 / 全局常驻", self)
-        self._act_scope.triggered.connect(self.hud.toggle_scope)
+        self._act_scope = QAction(self._scope_menu_label(), self)
+        self._act_scope.triggered.connect(self._toggle_scope_from_tray)
         self._act_quit = QAction("退出", self)
         self._act_quit.triggered.connect(self.quit_app)
 
@@ -178,7 +199,7 @@ class HudController(QObject):
         self.tray.activated.connect(self._on_tray_activated)
         self.tray.show()
 
-        # 原生窗口事件 Hook（Windows 零延迟 WinEvent；macOS 走自适应高频巡检）
+        # 原生窗口事件 Hook（Windows 零延迟 WinEvent；macOS 前台切换通知 + 自适应高频巡检）
         self._has_native_hook = self._win_tracker.start(self._on_native_window_event)
         self._idle_poll_ms = 110 if self._has_native_hook else 75
         self._hidden_poll_ms = 260 if self._has_native_hook else 160
@@ -200,15 +221,24 @@ class HudController(QObject):
 
         self._retry_timer = QTimer(self)
         self._retry_timer.setSingleShot(True)
-        self._retry_timer.timeout.connect(lambda: self.trigger_fetch(manual=False))
+        self._retry_timer.timeout.connect(lambda: self.trigger_fetch(manual=False, platform_id="antigravity"))
 
         self.app.aboutToQuit.connect(self._win_tracker.stop)
 
         self.hud.update_dock_position(fast=False)
-        QTimer.singleShot(200, lambda: self.trigger_fetch(manual=False))
+        QTimer.singleShot(200, lambda: self.trigger_fetch(manual=False, platform_id="antigravity"))
+
+    def _scope_menu_label(self) -> str:
+        cur = FOLLOW_MODE_LABELS.get(self.config.follow_mode, "◈ 跟随全部 AI")
+        return f"切换跟随模式（{cur}）"
+
+    def _toggle_scope_from_tray(self) -> None:
+        self.hud.toggle_scope()
+        self._act_scope.setText(self._scope_menu_label())
 
     def _sync_tray_menu_theme(self) -> None:
         self._tray_menu.setStyleSheet(build_menu_stylesheet(self.hud.palette))
+        self._act_scope.setText(self._scope_menu_label())
 
     def _boost_tracking_rate(self, duration_sec: float = 1.6) -> None:
         self._boost_until_ts = max(self._boost_until_ts, time.monotonic() + duration_sec)
@@ -248,6 +278,9 @@ class HudController(QObject):
         elif kind == "location":
             self._boost_tracking_rate(1.2)
             self._schedule_fast_sync()
+        elif kind == "title":
+            self._boost_tracking_rate(0.8)
+            self._schedule_full_sync()
         else:
             self._boost_tracking_rate(0.8)
             self._schedule_full_sync()
@@ -278,43 +311,138 @@ class HudController(QObject):
             self.hud.show()
             self.hud.toggle_detail()
 
+    def _on_platform_changed(self, platform_id: str) -> None:
+        pid = (platform_id or "antigravity").strip().lower()
+        cached = self.registry.get_snapshot(pid)
+        if cached is not None:
+            self._update_tray_from_snapshot(pid, cached)
+        if cached is None or self.registry.can_auto_fetch(pid, self.config.refresh_seconds):
+            self.trigger_fetch(manual=False, platform_id=pid)
+
+    def _on_claude_config_updated(self, session_key: str, org_id: str) -> None:
+        save_claude_credentials(session_key, org_id)
+        prov = self.registry.get("claude")
+        if isinstance(prov, ClaudeProvider):
+            prov.reset_backoff()
+        self.trigger_fetch(manual=True, platform_id="claude")
+
+    def _on_claude_config_cleared(self) -> None:
+        clear_claude_credentials()
+        prov = self.registry.get("claude")
+        if isinstance(prov, ClaudeProvider):
+            prov.reset_backoff()
+        snap = prov.fetch(force=True)
+        self.registry.set_snapshot("claude", snap)
+        self.hud.update_snapshot(snap, platform_id="claude")
+
+    def _on_chatgpt_record(self) -> None:
+        prov = self.registry.get("chatgpt")
+        if isinstance(prov, ChatGPTProvider):
+            snap = prov.record_message(1)
+            self.registry.set_snapshot("chatgpt", snap)
+            self.hud.update_snapshot(snap, platform_id="chatgpt")
+            self._update_tray_from_snapshot("chatgpt", snap)
+
+    def _on_chatgpt_rate_limit(self, mins: int) -> None:
+        prov = self.registry.get("chatgpt")
+        if isinstance(prov, ChatGPTProvider):
+            snap = prov.mark_rate_limited(mins)
+            self.registry.set_snapshot("chatgpt", snap)
+            self.hud.update_snapshot(snap, platform_id="chatgpt")
+            self._update_tray_from_snapshot("chatgpt", snap)
+
+    def _on_chatgpt_calibrated(self, payload: dict) -> None:
+        prov = self.registry.get("chatgpt")
+        if isinstance(prov, ChatGPTProvider):
+            snap = prov.calibrate(**payload)
+            self.registry.set_snapshot("chatgpt", snap)
+            self.hud.update_snapshot(snap, platform_id="chatgpt")
+            self._update_tray_from_snapshot("chatgpt", snap)
+
+    def _on_chatgpt_reset(self) -> None:
+        prov = self.registry.get("chatgpt")
+        if isinstance(prov, ChatGPTProvider):
+            snap = prov.reset_window()
+            self.registry.set_snapshot("chatgpt", snap)
+            self.hud.update_snapshot(snap, platform_id="chatgpt")
+            self._update_tray_from_snapshot("chatgpt", snap)
+
     def _on_fetch_timer(self) -> None:
         desired_ms = self.config.refresh_seconds * 1000
         if self.fetch_timer.interval() != desired_ms:
             self.fetch_timer.setInterval(desired_ms)
-        self.trigger_fetch(manual=False)
+        self.trigger_fetch(manual=False, platform_id=self.hud.current_view_platform())
 
-    def trigger_fetch(self, manual: bool = False) -> None:
-        if self._fetching:
+    def trigger_fetch(self, manual: bool = False, platform_id: Optional[str] = None) -> None:
+        pid = (platform_id or self.hud.current_view_platform()).strip().lower()
+        if pid in self._fetching_platforms:
             return
-        self._fetching = True
-        self.hud.set_refreshing(True, manual=manual)
+        if not manual and not self.registry.can_auto_fetch(pid, self.config.refresh_seconds):
+            return
 
-        self._thread = QThread(self)
-        self._worker = FetchWorker(self.tracker)
-        self._worker.moveToThread(self._thread)
-        self._thread.started.connect(self._worker.run)
-        self._worker.finished.connect(self._on_fetch_finished)
-        self._worker.finished.connect(self._thread.quit)
-        self._thread.finished.connect(self._cleanup_thread)
-        self._thread.start()
+        provider = self.registry.get(pid)
+        self._fetching_platforms.add(pid)
+        if pid == self.hud.current_view_platform():
+            self.hud.set_refreshing(True, manual=manual)
 
-    def _cleanup_thread(self) -> None:
-        if self._worker:
-            self._worker.deleteLater()
-            self._worker = None
-        if self._thread:
-            self._thread.deleteLater()
-            self._thread = None
+        thread = QThread(self)
+        worker = FetchWorker(provider, pid, manual)
+        worker.moveToThread(thread)
+        self._active_workers[pid] = (thread, worker)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._on_fetch_finished)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(lambda p=pid: self._cleanup_thread(p))
+        thread.start()
 
-    def _on_fetch_finished(self, snap: QuotaSnapshot) -> None:
-        self._fetching = False
-        self.hud.set_refreshing(False, manual=False)
+    def _cleanup_thread(self, platform_id: str) -> None:
+        pair = self._active_workers.pop(platform_id, None)
+        if pair:
+            thread, worker = pair
+            worker.deleteLater()
+            thread.deleteLater()
+
+    def _update_tray_from_snapshot(self, pid: str, snap: QuotaSnapshot) -> None:
+        if pid != self.hud.current_view_platform():
+            return
+        pname = PLATFORM_DISPLAY_NAMES.get(pid, "AI")
+        if not snap.ok:
+            self.tray.setIcon(_draw_tray_icon(None))
+            self.tray.setToolTip(f"{pname} Quota HUD\n{snap.error}")
+            return
+        primary = snap.find_primary_group(self.config.get_primary_group(pid))
+        b5 = primary.get_bucket("5h") if primary else None
+        bw = primary.get_bucket("weekly") if primary else None
+        main_b = b5 or bw
+        if main_b:
+            self.tray.setIcon(
+                _draw_tray_icon(
+                    main_b.remaining_pct,
+                    bw.remaining_pct if (bw and main_b is b5) else None,
+                    is_stale=snap.stale,
+                )
+            )
+            wk_line = f"\n周额度剩余: {bw.remaining_pct:.1f}%" if (bw and main_b is b5) else ""
+            stale_tag = "（缓存保鲜中）" if snap.stale else ("（估算）" if snap.is_estimated else "")
+            self.tray.setToolTip(
+                f"{pname} {primary.short_name}{stale_tag}\n"
+                f"剩余: {main_b.remaining_pct:.1f}% (已用 {main_b.used_pct:.1f}%)\n"
+                f"重置: {main_b.format_countdown_short()}{wk_line}"
+            )
+
+    def _on_fetch_finished(self, pid: str, snap: QuotaSnapshot, _manual: bool) -> None:
+        self._fetching_platforms.discard(pid)
+        self.registry.mark_fetched(pid)
+        if pid == self.hud.current_view_platform():
+            self.hud.set_refreshing(False, manual=False)
         self._sync_tray_menu_theme()
 
         if snap.ok:
-            self._retry_timer.stop()
-            self.hud.update_snapshot(snap)
+            if pid == "antigravity":
+                self._retry_timer.stop()
+            self.registry.set_snapshot(pid, snap)
+            self.hud.update_snapshot(snap, platform_id=pid)
+
             summary_parts = []
             for g in snap.groups:
                 b5 = g.get_bucket("5h")
@@ -322,60 +450,50 @@ class HudController(QObject):
                 p5 = f"{b5.remaining_pct:.1f}%" if b5 else "--"
                 pw = f"{bw.remaining_pct:.1f}%" if bw else "--"
                 summary_parts.append(f"{g.short_name}[5h={p5}, wk={pw}]")
-            logging.info("Quota fetched OK: %s", " | ".join(summary_parts))
+            logging.info("Quota[%s] fetched OK: %s", pid, " | ".join(summary_parts))
 
-            primary = snap.find_primary_group(self.config.primary_group_keyword)
+            self._update_tray_from_snapshot(pid, snap)
+            primary = snap.find_primary_group(self.config.get_primary_group(pid))
             b5 = primary.get_bucket("5h") if primary else None
-            bw = primary.get_bucket("weekly") if primary else None
             if b5:
-                self.tray.setIcon(_draw_tray_icon(b5.remaining_pct, bw.remaining_pct if bw else None, is_stale=False))
-                wk_line = f"\n周额度剩余: {bw.remaining_pct:.1f}%" if bw else ""
-                self.tray.setToolTip(
-                    f"Antigravity {primary.short_name}\n"
-                    f"5H 剩余: {b5.remaining_pct:.1f}% (已用 {b5.used_pct:.1f}%)\n"
-                    f"重置: {b5.format_countdown_short()}{wk_line}"
-                )
-                self._check_low_alert(b5.remaining_pct)
+                self._check_low_alert(pid, b5.remaining_pct)
             return
 
-        logging.warning("Quota fetch failed (streak=%d): %s", snap.consecutive_failures, snap.error)
-        stale_snap = self.tracker.build_stale_fallback(snap.error)
-        if stale_snap is not None:
-            self.hud.update_snapshot(stale_snap)
-            primary = stale_snap.find_primary_group(self.config.primary_group_keyword)
-            b5 = primary.get_bucket("5h") if primary else None
-            bw = primary.get_bucket("weekly") if primary else None
-            if b5:
-                self.tray.setIcon(_draw_tray_icon(b5.remaining_pct, bw.remaining_pct if bw else None, is_stale=True))
-                self.tray.setToolTip(
-                    f"Antigravity {primary.short_name}（缓存保鲜中）\n"
-                    f"5H 剩余: {b5.remaining_pct:.1f}% · 最近同步异常，后台重试中"
-                )
-            if snap.consecutive_failures <= 2 and not self._retry_timer.isActive():
+        logging.warning("Quota[%s] fetch failed (streak=%d): %s", pid, snap.consecutive_failures, snap.error)
+        provider = self.registry.get(pid)
+        stale_snap = provider.build_stale_fallback(snap.error)
+        if stale_snap is not None and not snap.needs_config:
+            self.registry.set_snapshot(pid, stale_snap)
+            self.hud.update_snapshot(stale_snap, platform_id=pid)
+            self._update_tray_from_snapshot(pid, stale_snap)
+            if pid == "antigravity" and snap.consecutive_failures <= 2 and not self._retry_timer.isActive():
                 self._retry_timer.start(10_000)
         else:
-            self.hud.update_snapshot(snap)
-            self.tray.setIcon(_draw_tray_icon(None))
+            self.registry.set_snapshot(pid, snap)
+            self.hud.update_snapshot(snap, platform_id=pid)
+            self._update_tray_from_snapshot(pid, snap)
 
-    def _check_low_alert(self, remaining_pct: float) -> None:
+    def _check_low_alert(self, platform_id: str, remaining_pct: float) -> None:
         if not self.config.alert_enabled:
             return
+        pname = PLATFORM_DISPLAY_NAMES.get(platform_id, "AI")
+        cur_level = self._alerted_levels.get(platform_id, 100)
         if remaining_pct >= 25.0:
-            self._alerted_level = 100
+            self._alerted_levels[platform_id] = 100
             return
-        if remaining_pct <= 10.0 and self._alerted_level > 10:
-            self._alerted_level = 10
+        if remaining_pct <= 10.0 and cur_level > 10:
+            self._alerted_levels[platform_id] = 10
             self.tray.showMessage(
-                "Antigravity 算力即将耗尽",
-                f"5 小时窗口仅剩 {remaining_pct:.1f}%，请注意切换模型或等待重置。",
+                f"{pname} 算力即将耗尽",
+                f"当前主窗口仅剩 {remaining_pct:.1f}%，请注意切换模型或等待重置。",
                 QSystemTrayIcon.MessageIcon.Warning,
                 5000,
             )
-        elif remaining_pct <= 20.0 and self._alerted_level > 20:
-            self._alerted_level = 20
+        elif remaining_pct <= 20.0 and cur_level > 20:
+            self._alerted_levels[platform_id] = 20
             self.tray.showMessage(
-                "Antigravity 算力提醒",
-                f"5 小时窗口剩余 {remaining_pct:.1f}%。",
+                f"{pname} 算力提醒",
+                f"当前主窗口剩余 {remaining_pct:.1f}%。",
                 QSystemTrayIcon.MessageIcon.Information,
                 4000,
             )
@@ -386,6 +504,9 @@ class HudController(QObject):
         self.dock_timer.stop()
         self.tick_timer.stop()
         self.fetch_timer.stop()
+        for thread, _worker in list(self._active_workers.values()):
+            thread.quit()
+            thread.wait(1000)
         self.tray.hide()
         self.hud.detail.close()
         self.hud.close()
