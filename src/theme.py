@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
@@ -159,6 +160,16 @@ def contrast_ratio(hex1: str, hex2: str) -> float:
     return (lighter + 0.05) / (darker + 0.05)
 
 
+def hex_color_distance(hex1: str, hex2: str) -> float:
+    """计算两个十六进制颜色的 RGB 欧氏距离，用于过滤轻微采样噪点"""
+    try:
+        r1, g1, b1 = _parse_hex_rgb(hex1)
+        r2, g2, b2 = _parse_hex_rgb(hex2)
+        return float(((r1 - r2) ** 2 + (g1 - g2) ** 2 + (b1 - b2) ** 2) ** 0.5)
+    except ValueError:
+        return 999.0
+
+
 class ThemeSampleFilter:
     """实时采样防闪白滤波器：明暗极性翻转须连续多帧一致确认，过滤单帧弹窗掠过噪点"""
 
@@ -208,8 +219,19 @@ class ThemeSampleFilter:
         return self._stable_hex
 
 
-def detect_system_dark() -> bool:
-    """跨平台检测操作系统当前深色模式"""
+_SYS_DARK_CACHE_TS: float = 0.0
+_SYS_DARK_CACHE_VAL: bool = True
+_SYS_DARK_TTL_SECONDS: float = 5.0
+
+
+def detect_system_dark(force_refresh: bool = False) -> bool:
+    """跨平台检测操作系统当前深色模式（带 5 秒 TTL 缓存，避免高频轮询阻塞 UI 线程）"""
+    global _SYS_DARK_CACHE_TS, _SYS_DARK_CACHE_VAL
+    now_ts = time.monotonic()
+    if not force_refresh and _SYS_DARK_CACHE_TS > 0.0 and (now_ts - _SYS_DARK_CACHE_TS) < _SYS_DARK_TTL_SECONDS:
+        return _SYS_DARK_CACHE_VAL
+
+    is_dark = True
     if sys.platform == "win32":
         try:
             import winreg
@@ -218,21 +240,34 @@ def detect_system_dark() -> bool:
                 r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
             ) as key:
                 val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-                return int(val) == 0
+                is_dark = int(val) == 0
         except OSError:
-            return True
+            is_dark = True
     elif sys.platform == "darwin":
+        read_ok = False
         try:
-            res = subprocess.run(
-                ["defaults", "read", "-g", "AppleInterfaceStyle"],
-                capture_output=True,
-                text=True,
-                timeout=2,
-            )
-            return "dark" in res.stdout.lower()
+            from Foundation import NSUserDefaults  # type: ignore
+
+            style = NSUserDefaults.standardUserDefaults().stringForKey_("AppleInterfaceStyle")
+            is_dark = "dark" in str(style or "").lower()
+            read_ok = True
         except Exception:
-            return True
-    return True
+            read_ok = False
+        if not read_ok:
+            try:
+                res = subprocess.run(
+                    ["defaults", "read", "-g", "AppleInterfaceStyle"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                )
+                is_dark = "dark" in res.stdout.lower()
+            except Exception:
+                is_dark = True
+
+    _SYS_DARK_CACHE_TS = now_ts
+    _SYS_DARK_CACHE_VAL = is_dark
+    return is_dark
 
 
 def _build_dark_from_host(host_hex: str) -> ThemePalette:

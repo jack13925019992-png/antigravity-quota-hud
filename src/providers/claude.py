@@ -102,7 +102,7 @@ def detect_local_claude_oauth(oauth_path: Optional[Path] = None) -> str:
     return ""
 
 
-def _http_get_json(url: str, headers: dict[str, str], timeout: int = 15) -> object:
+def _http_get_json(url: str, headers: dict[str, str], timeout: int = 10) -> object:
     req = urllib.request.Request(url, headers=headers, method="GET")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8", errors="replace")
@@ -199,6 +199,26 @@ class ClaudeProvider(BaseQuotaProvider):
         self._backoff_reason = ""
         self._last_request_ts = 0.0
 
+    def clear_cached_state(self) -> None:
+        """清除内存中的历史快照、增量基线与熔断状态"""
+        self._last_good = None
+        self._baseline.clear()
+        self._previous.clear()
+        self._consecutive_failures = 0
+        self.reset_backoff()
+
+    def build_unconfigured_snapshot(self, now: Optional[datetime] = None) -> QuotaSnapshot:
+        """零阻塞构造未配置引导快照"""
+        return QuotaSnapshot(
+            ok=False,
+            fetched_at=now or datetime.now(timezone.utc),
+            error="尚未配置 Claude 只读凭据",
+            platform_id=self.provider_id,
+            provider_name=self.display_name,
+            needs_config=True,
+            hint="点击下方「只读凭据配置」填入 sessionKey（仅存本机，≥60 秒低频查询）",
+        )
+
     def _safe_cached_copy(self, hint: str = "") -> Optional[QuotaSnapshot]:
         good = self._last_good
         if good is None:
@@ -224,15 +244,7 @@ class ClaudeProvider(BaseQuotaProvider):
         session_key, org_id = load_claude_credentials(self._secrets_path)
         oauth_token = "" if session_key else detect_local_claude_oauth(self._oauth_path)
         if not session_key and not oauth_token:
-            return QuotaSnapshot(
-                ok=False,
-                fetched_at=now,
-                error="尚未配置 Claude 只读凭据",
-                platform_id=self.provider_id,
-                provider_name=self.display_name,
-                needs_config=True,
-                hint="点击下方「只读配置」填入 sessionKey（仅存本机，≥60 秒低频查询）",
-            )
+            return self.build_unconfigured_snapshot(now)
 
         # 熔断退避期内不发起后台自动请求
         if not force and now_mono < self._backoff_until_ts:
@@ -298,6 +310,12 @@ class ClaudeProvider(BaseQuotaProvider):
                 self._backoff_reason = f"触发 Claude 频控保护 (429)，已暂停自动同步 {retry_sec}s"
                 return self._fail(now, self._backoff_reason)
             return self._fail(now, f"Claude 接口异常 (HTTP {code})")
+        except TimeoutError:
+            return self._fail(now, "Claude 请求超时，请检查网络或代理设置")
+        except urllib.error.URLError as exc:
+            if isinstance(getattr(exc, "reason", None), TimeoutError):
+                return self._fail(now, "Claude 请求超时，请检查网络或代理设置")
+            return self._fail(now, "无法连接 Claude 服务，请检查网络或代理")
         except Exception as exc:
             return self._fail(now, f"Claude 请求失败: {type(exc).__name__}")
 

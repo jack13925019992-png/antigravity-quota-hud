@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import sys
 import time
+from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional
@@ -53,7 +54,17 @@ class FetchWorker(QObject):
         self._manual = manual
 
     def run(self) -> None:
-        snap = self._provider.fetch(force=self._manual)
+        try:
+            snap = self._provider.fetch(force=self._manual)
+        except Exception as exc:
+            logging.exception("FetchWorker[%s] unexpected error", self._platform_id)
+            snap = QuotaSnapshot(
+                ok=False,
+                fetched_at=datetime.now(timezone.utc),
+                error=f"采集异常: {type(exc).__name__}",
+                platform_id=self._platform_id,
+                provider_name=getattr(self._provider, "display_name", self._platform_id),
+            )
         self.finished.emit(self._platform_id, snap, self._manual)
 
 
@@ -151,6 +162,7 @@ class HudController(QObject):
         self._pending_fast_sync = False
         self._pending_full_sync = False
         self._boost_until_ts = 0.0
+        self._last_tray_sig = ""
 
         # 预加载纯本地 ChatGPT 混合估算缓存，确保切换即可秒显
         init_gpt = self.registry.get("chatgpt").fetch(force=False)
@@ -163,6 +175,7 @@ class HudController(QObject):
         self.hud.target_window_changed.connect(self._win_tracker.set_target_hwnd)
         self.hud.window_motion_detected.connect(self._boost_tracking_rate)
         self.hud.platform_changed.connect(self._on_platform_changed)
+        self.hud.interval_changed.connect(self._on_interval_changed)
         self.hud.claude_config_updated.connect(self._on_claude_config_updated)
         self.hud.claude_config_cleared.connect(self._on_claude_config_cleared)
         self.hud.chatgpt_record_clicked.connect(self._on_chatgpt_record)
@@ -237,8 +250,18 @@ class HudController(QObject):
         self._act_scope.setText(self._scope_menu_label())
 
     def _sync_tray_menu_theme(self) -> None:
+        scope_txt = self._scope_menu_label()
+        sig = f"{self.hud.palette.is_dark}:{self.hud.palette.text_primary}:{scope_txt}"
+        if sig == self._last_tray_sig:
+            return
+        self._last_tray_sig = sig
         self._tray_menu.setStyleSheet(build_menu_stylesheet(self.hud.palette))
-        self._act_scope.setText(self._scope_menu_label())
+        self._act_scope.setText(scope_txt)
+
+    def _on_interval_changed(self, seconds: int) -> None:
+        desired_ms = max(10, int(seconds)) * 1000
+        if self.fetch_timer.interval() != desired_ms:
+            self.fetch_timer.setInterval(desired_ms)
 
     def _boost_tracking_rate(self, duration_sec: float = 1.6) -> None:
         self._boost_until_ts = max(self._boost_until_ts, time.monotonic() + duration_sec)
@@ -330,10 +353,16 @@ class HudController(QObject):
         clear_claude_credentials()
         prov = self.registry.get("claude")
         if isinstance(prov, ClaudeProvider):
-            prov.reset_backoff()
-        snap = prov.fetch(force=True)
+            prov.clear_cached_state()
+            if prov.is_configured():
+                self.trigger_fetch(manual=True, platform_id="claude")
+                return
+            snap = prov.build_unconfigured_snapshot()
+        else:
+            snap = prov.fetch(force=True)
         self.registry.set_snapshot("claude", snap)
         self.hud.update_snapshot(snap, platform_id="claude")
+        self._update_tray_from_snapshot("claude", snap)
 
     def _on_chatgpt_record(self) -> None:
         prov = self.registry.get("chatgpt")
@@ -504,6 +533,11 @@ class HudController(QObject):
         self.dock_timer.stop()
         self.tick_timer.stop()
         self.fetch_timer.stop()
+        if self.hud.detail._active_modal is not None:
+            try:
+                self.hud.detail._active_modal.reject()
+            except Exception:
+                pass
         for thread, _worker in list(self._active_workers.values()):
             thread.quit()
             thread.wait(1000)

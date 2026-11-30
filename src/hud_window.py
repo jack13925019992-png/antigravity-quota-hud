@@ -16,6 +16,7 @@ from PySide6.QtCore import (
     QRect,
     QRectF,
     Qt,
+    QTimer,
     QVariantAnimation,
     Signal,
 )
@@ -25,11 +26,13 @@ from PySide6.QtGui import (
     QFont,
     QFontMetrics,
     QGuiApplication,
+    QKeySequence,
     QLinearGradient,
     QPainter,
     QPainterPath,
     QPen,
     QRadialGradient,
+    QShortcut,
 )
 from PySide6.QtWidgets import (
     QComboBox,
@@ -63,6 +66,7 @@ from .theme import (
     ThemeSampleFilter,
     build_menu_stylesheet,
     gauge_colors,
+    hex_color_distance,
     resolve_palette,
     status_dot_color,
     weekly_gauge_colors,
@@ -450,33 +454,110 @@ class BucketRowWidget(QFrame):
         self.reset_lbl.setStyleSheet(f"color: {palette.text_secondary}; font-size: 11px; border: none; background: transparent;")
         self.delta_lbl.setStyleSheet(f"color: {d_color}; font-size: 11px; font-weight: 600; border: none; background: transparent;")
 
+    def update_countdown(self, bucket: QuotaBucket, now_utc: datetime) -> None:
+        """仅原地刷新重置倒计时文案，避免销毁重建卡片"""
+        countdown = bucket.format_countdown_short(now_utc)
+        reset_at = bucket.format_reset_local(now_utc)
+        if countdown in ("未触发", "--"):
+            self.reset_lbl.setText(f"状态: {reset_at}")
+        else:
+            self.reset_lbl.setText(f"重置: {countdown} 后（{reset_at}）")
+
+
+def _build_dialog_stylesheet(palette: ThemePalette) -> str:
+    """构建二级弹窗统一样式表（含焦点框、悬停态、按下态与右键菜单可读性）"""
+    bg = "#12141A" if palette.is_dark else "#FCFDFF"
+    fg = palette.text_primary
+    bd = "rgba(255, 255, 255, 34)" if palette.is_dark else "rgba(15, 23, 42, 26)"
+    focus_bd = "rgba(255, 255, 255, 110)" if palette.is_dark else "rgba(15, 23, 42, 110)"
+    inp_bg = "rgba(255, 255, 255, 14)" if palette.is_dark else "rgba(15, 23, 42, 8)"
+    pressed_bg = "rgba(255, 255, 255, 44)" if palette.is_dark else "rgba(15, 23, 42, 28)"
+    return (
+        f"QDialog {{ background: {bg}; color: {fg}; }}"
+        f"QLabel {{ color: {fg}; font-size: 12px; }}"
+        f"QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {{ "
+        f"background: {inp_bg}; color: {fg}; border: 1px solid {bd}; "
+        f"border-radius: 7px; padding: 6px 8px; font-size: 12px; }}"
+        f"QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus {{ "
+        f"border: 1px solid {focus_bd}; }}"
+        f"QPushButton {{ background: {palette.btn_bg}; color: {fg}; border: 1px solid {bd}; "
+        f"border-radius: 7px; padding: 5px 11px; font-size: 11.5px; }}"
+        f"QPushButton:hover {{ background: {palette.btn_hover}; }}"
+        f"QPushButton:pressed {{ background: {pressed_bg}; }}"
+        f"QPushButton:disabled {{ opacity: 0.45; }}"
+        f"QPushButton#primaryBtn {{ background: {palette.btn_active_bg}; color: {palette.btn_active_text}; font-weight: 600; }}"
+        f"QPushButton#primaryBtn:hover {{ background: {palette.btn_hover}; border: 1px solid {focus_bd}; }}"
+        f"QPushButton#primaryBtn:pressed {{ background: {pressed_bg}; }}"
+        + build_menu_stylesheet(palette)
+    )
+
+
+def _center_and_elevate_dialog(
+    dlg: QDialog,
+    parent_widget: Optional[QWidget],
+    focus_widget: Optional[QWidget] = None,
+) -> None:
+    """将二级弹窗居中于父面板并置于顶层（兼容 Windows/macOS 全屏 Space 与输入焦点）"""
+    dlg.adjustSize()
+    scr = (
+        (parent_widget.screen() if parent_widget is not None else None)
+        or QGuiApplication.screenAt(dlg.geometry().center())
+        or QGuiApplication.primaryScreen()
+    )
+    if parent_widget is not None and parent_widget.isVisible():
+        pg = parent_widget.frameGeometry()
+        tx = pg.center().x() - dlg.width() // 2
+        ty = pg.center().y() - dlg.height() // 2
+    elif scr is not None:
+        area = scr.availableGeometry()
+        tx = area.center().x() - dlg.width() // 2
+        ty = area.center().y() - dlg.height() // 2
+    else:
+        tx, ty = dlg.x(), dlg.y()
+
+    if scr is not None:
+        area = scr.availableGeometry()
+        tx = max(area.left() + 8, min(tx, area.right() - dlg.width() - 8))
+        ty = max(area.top() + 8, min(ty, area.bottom() - dlg.height() - 8))
+    dlg.move(tx, ty)
+    configure_overlay_window(int(dlg.winId()), elevated=True)
+
+    def _activate() -> None:
+        if not dlg.isVisible():
+            return
+        configure_overlay_window(int(dlg.winId()), elevated=True)
+        dlg.raise_()
+        dlg.activateWindow()
+        if focus_widget is not None:
+            focus_widget.setFocus(Qt.FocusReason.PopupFocusReason)
+
+    QTimer.singleShot(0, _activate)
+
 
 class ClaudeConfigDialog(QDialog):
     """Claude 只读防呆配置弹窗（仅存本机，强制 ≥60 秒轮询，不注入官方客户端）"""
 
     def __init__(self, palette: ThemePalette, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Claude 只读配置")
-        self.setModal(True)
-        self.setFixedWidth(360)
+        self.setWindowTitle("Claude 只读凭据配置")
+        self.setWindowFlags(
+            Qt.WindowType.Dialog
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowCloseButtonHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.setMinimumWidth(440)
+        self._parent_ref = parent
         self.cleared = False
         self.session_key = ""
         self.org_id = ""
 
         cur_key, cur_org = load_claude_credentials()
 
-        bg = "#12141A" if palette.is_dark else "#FCFDFF"
-        fg = palette.text_primary
         sub = palette.text_secondary
-        bd = "rgba(255, 255, 255, 34)" if palette.is_dark else "rgba(15, 23, 42, 26)"
-        inp_bg = "rgba(255, 255, 255, 14)" if palette.is_dark else "rgba(15, 23, 42, 8)"
-        self.setStyleSheet(
-            f"QDialog {{ background: {bg}; color: {fg}; }}"
-            f"QLabel {{ color: {fg}; font-size: 12px; }}"
-            f"QLineEdit {{ background: {inp_bg}; color: {fg}; border: 1px solid {bd}; border-radius: 7px; padding: 6px 8px; font-size: 12px; }}"
-            f"QPushButton {{ background: {palette.btn_bg}; color: {fg}; border: 1px solid {bd}; border-radius: 7px; padding: 5px 10px; font-size: 11px; }}"
-            f"QPushButton:hover {{ background: {palette.btn_hover}; }}"
-        )
+        self.setStyleSheet(_build_dialog_stylesheet(palette))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -497,44 +578,70 @@ class ClaudeConfigDialog(QDialog):
         key_row.setSpacing(6)
         self.key_edit = QLineEdit(cur_key)
         self.key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key_edit.setPlaceholderText("粘贴浏览器 Cookie 中的 sessionKey (sk-ant-sid...)")
-        toggle_btn = QPushButton("显示")
-        toggle_btn.setFixedWidth(48)
+        self.key_edit.setContextMenuPolicy(Qt.ContextMenuPolicy.DefaultContextMenu)
+        self.key_edit.setPlaceholderText("粘贴 Cookie 中的 sessionKey (sk-ant-sid...)")
+        self.key_edit.setToolTip(
+            "从浏览器开发者工具 Application/存储 → Cookies → claude.ai 中复制 sessionKey 的值；支持 Ctrl+V / Cmd+V 或右键粘贴"
+        )
+        self.toggle_btn = QPushButton("显示")
+        self.toggle_btn.setFixedWidth(52)
+        self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle_btn.setToolTip("显示或隐藏 sessionKey 明文")
 
         def _toggle_echo() -> None:
             is_pwd = self.key_edit.echoMode() == QLineEdit.EchoMode.Password
             self.key_edit.setEchoMode(QLineEdit.EchoMode.Normal if is_pwd else QLineEdit.EchoMode.Password)
-            toggle_btn.setText("隐藏" if is_pwd else "显示")
+            self.toggle_btn.setText("隐藏" if is_pwd else "显示")
 
-        toggle_btn.clicked.connect(_toggle_echo)
+        self.toggle_btn.clicked.connect(_toggle_echo)
         key_row.addWidget(self.key_edit)
-        key_row.addWidget(toggle_btn)
+        key_row.addWidget(self.toggle_btn)
 
         self.org_edit = QLineEdit(cur_org)
+        self.org_edit.setContextMenuPolicy(Qt.ContextMenuPolicy.DefaultContextMenu)
         self.org_edit.setPlaceholderText("选填，留空将自动探测 Organization UUID")
+        self.org_edit.setToolTip(
+            "通常可留空，保存后会自动探测；若多组织账号探测不准，可手动填入 claude.ai 的 Organization UUID"
+        )
 
         form.addRow("sessionKey:", key_row)
         form.addRow("Org ID:", self.org_edit)
         root.addLayout(form)
 
+        self.error_lbl = QLabel("")
+        self.error_lbl.setWordWrap(True)
+        self.error_lbl.setStyleSheet("color: #EF4444; font-size: 11px;")
+        self.error_lbl.hide()
+        root.addWidget(self.error_lbl)
+        self.key_edit.textChanged.connect(lambda _t: self.error_lbl.hide())
+
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        clear_btn = QPushButton("清除凭据")
-        cancel_btn = QPushButton("取消")
-        save_btn = QPushButton("保存并刷新")
-        save_btn.setStyleSheet(
-            f"QPushButton {{ background: {palette.btn_active_bg}; color: {palette.btn_active_text}; font-weight: 600; }}"
-        )
+        self.clear_btn = QPushButton("清除凭据")
+        self.clear_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_btn.setToolTip("删除本机已保存的 Claude 只读凭据")
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_btn.setToolTip("放弃修改并关闭窗口 (Esc)")
+        self.save_btn = QPushButton("保存并刷新")
+        self.save_btn.setObjectName("primaryBtn")
+        self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_btn.setDefault(True)
+        self.save_btn.setToolTip("保存凭据到本机并立即异步刷新 Claude 算力")
 
-        clear_btn.clicked.connect(self._on_clear)
-        cancel_btn.clicked.connect(self.reject)
-        save_btn.clicked.connect(self._on_save)
+        self.clear_btn.clicked.connect(self._on_clear)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.save_btn.clicked.connect(self._on_save)
 
-        btn_row.addWidget(clear_btn)
+        btn_row.addWidget(self.clear_btn)
         btn_row.addStretch(1)
-        btn_row.addWidget(cancel_btn)
-        btn_row.addWidget(save_btn)
+        btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.save_btn)
         root.addLayout(btn_row)
+
+    def showEvent(self, event: object) -> None:
+        super().showEvent(event)
+        _center_and_elevate_dialog(self, self._parent_ref, focus_widget=self.key_edit)
 
     def _on_clear(self) -> None:
         self.cleared = True
@@ -544,6 +651,9 @@ class ClaudeConfigDialog(QDialog):
         self.session_key = self.key_edit.text().strip()
         self.org_id = self.org_edit.text().strip()
         if not self.session_key:
+            self.error_lbl.setText("请先粘贴有效的 sessionKey，再点击保存并刷新。")
+            self.error_lbl.show()
+            self.adjustSize()
             self.key_edit.setFocus()
             return
         self.accept()
@@ -565,23 +675,21 @@ class ChatGPTCalibrateDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("ChatGPT 手动校准")
-        self.setModal(True)
-        self.setFixedWidth(360)
+        self.setWindowFlags(
+            Qt.WindowType.Dialog
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowSystemMenuHint
+            | Qt.WindowType.WindowCloseButtonHint
+            | Qt.WindowType.WindowStaysOnTopHint
+        )
+        self.setWindowModality(Qt.WindowModality.WindowModal)
+        self.setMinimumWidth(390)
+        self._parent_ref = parent
         self.reset_requested = False
         self.result_payload: dict = {}
 
-        bg = "#12141A" if palette.is_dark else "#FCFDFF"
-        fg = palette.text_primary
         sub = palette.text_secondary
-        bd = "rgba(255, 255, 255, 34)" if palette.is_dark else "rgba(15, 23, 42, 26)"
-        inp_bg = "rgba(255, 255, 255, 14)" if palette.is_dark else "rgba(15, 23, 42, 8)"
-        self.setStyleSheet(
-            f"QDialog {{ background: {bg}; color: {fg}; }}"
-            f"QLabel {{ color: {fg}; font-size: 12px; }}"
-            f"QComboBox, QSpinBox, QDoubleSpinBox {{ background: {inp_bg}; color: {fg}; border: 1px solid {bd}; border-radius: 7px; padding: 4px 8px; font-size: 12px; }}"
-            f"QPushButton {{ background: {palette.btn_bg}; color: {fg}; border: 1px solid {bd}; border-radius: 7px; padding: 5px 10px; font-size: 11px; }}"
-            f"QPushButton:hover {{ background: {palette.btn_hover}; }}"
-        )
+        self.setStyleSheet(_build_dialog_stylesheet(palette))
 
         root = QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
@@ -653,22 +761,31 @@ class ChatGPTCalibrateDialog(QDialog):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        reset_btn = QPushButton("清空归零")
-        cancel_btn = QPushButton("取消")
-        apply_btn = QPushButton("应用校准")
-        apply_btn.setStyleSheet(
-            f"QPushButton {{ background: {palette.btn_active_bg}; color: {palette.btn_active_text}; font-weight: 600; }}"
-        )
+        self.reset_btn = QPushButton("清空归零")
+        self.reset_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.reset_btn.setToolTip("清空本地估算记录并恢复 100% 满额")
+        self.cancel_btn = QPushButton("取消")
+        self.cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_btn.setToolTip("放弃修改并关闭窗口 (Esc)")
+        self.apply_btn = QPushButton("应用校准")
+        self.apply_btn.setObjectName("primaryBtn")
+        self.apply_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.apply_btn.setDefault(True)
+        self.apply_btn.setToolTip("按当前设定校准本地估算基线")
 
-        reset_btn.clicked.connect(self._on_reset)
-        cancel_btn.clicked.connect(self.reject)
-        apply_btn.clicked.connect(self._on_apply)
+        self.reset_btn.clicked.connect(self._on_reset)
+        self.cancel_btn.clicked.connect(self.reject)
+        self.apply_btn.clicked.connect(self._on_apply)
 
-        btn_row.addWidget(reset_btn)
+        btn_row.addWidget(self.reset_btn)
         btn_row.addStretch(1)
-        btn_row.addWidget(cancel_btn)
-        btn_row.addWidget(apply_btn)
+        btn_row.addWidget(self.cancel_btn)
+        btn_row.addWidget(self.apply_btn)
         root.addLayout(btn_row)
+
+    def showEvent(self, event: object) -> None:
+        super().showEvent(event)
+        _center_and_elevate_dialog(self, self._parent_ref, focus_widget=self.plan_combo)
 
     def _on_reset(self) -> None:
         self.reset_requested = True
@@ -686,6 +803,31 @@ class ChatGPTCalibrateDialog(QDialog):
             "reset_in_minutes": reset_mins if reset_mins > 0 else None,
         }
         self.accept()
+
+
+def _build_detail_container_stylesheet(palette: ThemePalette) -> str:
+    """构建详情面板容器级统一样式表（含悬停态、按下态、禁用态与选中态，避免定时重设破坏点击热区）"""
+    pressed_bg = "rgba(255, 255, 255, 48)" if palette.is_dark else "rgba(15, 23, 42, 32)"
+    close_hover_bg = "rgba(239, 68, 68, 56)" if palette.is_dark else "rgba(220, 38, 38, 28)"
+    close_hover_fg = "#FCA5A5" if palette.is_dark else "#B91C1C"
+    close_hover_bd = "rgba(239, 68, 68, 130)" if palette.is_dark else "rgba(220, 38, 38, 95)"
+    return (
+        f"#detailContainer {{ background: {palette.panel_bg}; border: 1px solid {palette.panel_border}; border-radius: 13px; }}"
+        f"#detailContainer QPushButton {{ background: {palette.btn_bg}; color: {palette.text_secondary}; "
+        f"border: 1px solid {palette.card_border}; border-radius: 7px; font-size: 11px; padding: 2px 6px; }}"
+        f"#detailContainer QPushButton:hover {{ background: {palette.btn_hover}; color: {palette.text_primary}; }}"
+        f"#detailContainer QPushButton:pressed {{ background: {pressed_bg}; color: {palette.text_primary}; }}"
+        f"#detailContainer QPushButton:disabled {{ opacity: 0.52; color: {palette.text_muted}; }}"
+        f'#detailContainer QPushButton[active="true"] {{ background: {palette.btn_active_bg}; color: {palette.btn_active_text}; font-weight: 600; }}'
+        f'#detailContainer QPushButton[active="true"]:hover {{ background: {palette.btn_hover}; color: {palette.text_primary}; }}'
+        f'#detailContainer QPushButton[active="true"]:pressed {{ background: {pressed_bg}; color: {palette.text_primary}; }}'
+        f"#detailContainer QPushButton#pinBtn {{ padding: 2px 8px; font-size: 11px; }}"
+        f"#detailContainer QPushButton#closeBtn {{ padding: 0px; font-size: 12px; font-weight: 600; }}"
+        f"#detailContainer QPushButton#closeBtn:hover {{ background: {close_hover_bg}; color: {close_hover_fg}; border: 1px solid {close_hover_bd}; }}"
+        f"#detailContainer QPushButton#closeBtn:pressed {{ background: {close_hover_bd}; color: #FFFFFF; }}"
+        f'#detailContainer QPushButton[grpPin="true"] {{ font-size: 10px; padding: 1px 7px; border-radius: 6px; color: {palette.text_muted}; }}'
+        f'#detailContainer QPushButton[grpPin="true"][active="true"] {{ color: {palette.btn_active_text}; }}'
+    )
 
 
 class DetailPopup(QWidget):
@@ -718,6 +860,7 @@ class DetailPopup(QWidget):
             | Qt.WindowType.Tool
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self.setFixedWidth(376)
 
         self._palette: Optional[ThemePalette] = None
@@ -727,7 +870,13 @@ class DetailPopup(QWidget):
         self._host_kind: str = "desktop"
         self._overlay_configured = False
         self._shown_at_ts = 0.0
+        self._last_dismiss_ts = 0.0
         self._modal_open = False
+        self._active_modal: Optional[QDialog] = None
+        self._last_theme_sig: str = ""
+        self._last_groups_sig: Optional[tuple] = None
+        self._bucket_rows: list[tuple[BucketRowWidget, QuotaBucket]] = []
+        self._all_static_btns: list[QPushButton] = []
 
         self._fade_anim = QVariantAnimation(self)
         self._fade_anim.setDuration(140)
@@ -756,15 +905,18 @@ class DetailPopup(QWidget):
         self.header_title = QLabel("Antigravity 算力详情")
         self.source_badge = QLabel("")
         self.sync_lbl = QLabel("同步中...")
-        self.pin_btn = QPushButton("○")
-        self.pin_btn.setToolTip("固定面板（不随失焦自动收起）")
-        self.pin_btn.setFixedSize(24, 24)
+        self.pin_btn = QPushButton("○ 固定")
+        self.pin_btn.setObjectName("pinBtn")
+        self.pin_btn.setToolTip("点击固定面板（失焦时不会自动收起）")
+        self.pin_btn.setFixedHeight(24)
+        self.pin_btn.setMinimumWidth(64)
         self.pin_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.pin_btn.clicked.connect(self.toggle_pin_clicked.emit)
 
         self.close_btn = QPushButton("✕")
-        self.close_btn.setToolTip("收起详情 (Esc)")
-        self.close_btn.setFixedSize(24, 24)
+        self.close_btn.setObjectName("closeBtn")
+        self.close_btn.setToolTip("关闭面板 (Esc)")
+        self.close_btn.setFixedSize(26, 26)
         self.close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.close_btn.clicked.connect(self.close_clicked.emit)
 
@@ -780,10 +932,16 @@ class DetailPopup(QWidget):
         platform_row = QHBoxLayout()
         platform_row.setSpacing(6)
         self._platform_btns: dict[str, QPushButton] = {}
+        platform_tips = {
+            "antigravity": "切换到 Antigravity 官方 CLI 算力视图",
+            "claude": "切换到 Claude 网页/桌面端算力视图",
+            "chatgpt": "切换到 ChatGPT 混合估算算力视图",
+        }
         for pid, label in (("antigravity", "Antigravity"), ("claude", "Claude"), ("chatgpt", "ChatGPT")):
             btn = QPushButton(label)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setFixedHeight(22)
+            btn.setFixedHeight(24)
+            btn.setToolTip(platform_tips[pid])
             btn.clicked.connect(lambda _checked=False, p=pid: self.select_platform_clicked.emit(p))
             self._platform_btns[pid] = btn
             platform_row.addWidget(btn)
@@ -800,23 +958,27 @@ class DetailPopup(QWidget):
         layout.addLayout(self.groups_layout)
 
         # 平台专属工具条（仅在 Claude / ChatGPT 时按需显露）
-        self.provider_bar = QWidget(self)
+        self.provider_bar = QWidget(self.container)
         pb_layout = QHBoxLayout(self.provider_bar)
         pb_layout.setContentsMargins(0, 0, 0, 0)
         pb_layout.setSpacing(6)
 
         self.claude_cfg_btn = QPushButton("⚙ 只读凭据配置")
         self.claude_cfg_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.claude_cfg_btn.setFixedHeight(25)
+        self.claude_cfg_btn.setFixedHeight(26)
+        self.claude_cfg_btn.setToolTip("配置或清除 Claude sessionKey 只读凭据（仅存本机）")
         self.claude_cfg_btn.clicked.connect(self._open_claude_dialog)
         self.claude_note_lbl = QLabel("≥60s 低频只读 · 防风控")
 
         self.gpt_plus1_btn = QPushButton("+1 对话")
+        self.gpt_plus1_btn.setToolTip("手动记录 1 次 ChatGPT 对话消耗")
         self.gpt_limit_btn = QPushButton("标记限流")
+        self.gpt_limit_btn.setToolTip("标记当前已触发 ChatGPT 限流（进入 3 小时冷却倒计时）")
         self.gpt_cal_btn = QPushButton("手动校准")
+        self.gpt_cal_btn.setToolTip("打开 ChatGPT 套餐与当前剩余额度手动校准弹窗")
         for btn in (self.gpt_plus1_btn, self.gpt_limit_btn, self.gpt_cal_btn):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
-            btn.setFixedHeight(25)
+            btn.setFixedHeight(26)
         self.gpt_plus1_btn.clicked.connect(self.chatgpt_record_clicked.emit)
         self.gpt_limit_btn.clicked.connect(lambda: self.chatgpt_rate_limit_clicked.emit(180))
         self.gpt_cal_btn.clicked.connect(self._open_chatgpt_dialog)
@@ -832,8 +994,12 @@ class DetailPopup(QWidget):
         ctrl_row1 = QHBoxLayout()
         ctrl_row1.setSpacing(6)
         self.dock_btn = QPushButton("◎ 居中磁吸")
+        self.dock_btn.setToolTip("切换「居中磁吸宿主顶栏」与「自由悬浮」模式")
         self.scope_btn = QPushButton("◈ 跟随全部 AI")
+        self.scope_btn.setToolTip("切换跟随范围：跟随全部 AI / 仅随反重力 / 常驻显示")
         self.refresh_btn = QPushButton("↻ 立即刷新")
+        self.refresh_btn.setObjectName("refreshBtn")
+        self.refresh_btn.setToolTip("立即刷新当前平台算力配额")
         for btn in (self.dock_btn, self.scope_btn, self.refresh_btn):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setFixedHeight(26)
@@ -847,9 +1013,12 @@ class DetailPopup(QWidget):
 
         ctrl_row2 = QHBoxLayout()
         ctrl_row2.setSpacing(6)
-        self.theme_btn = QPushButton("◑ 主题: 自动")
+        self.theme_btn = QPushButton("◑ 自动(随软件)")
+        self.theme_btn.setToolTip("切换外观主题：自动(随软件) / 深色 / 浅色")
         self.interval_btn = QPushButton("◷ 60秒")
+        self.interval_btn.setToolTip("切换后台自动刷新间隔：30秒 / 60秒 / 120秒")
         self.autostart_btn = QPushButton("↗ 自启: 关")
+        self.autostart_btn.setToolTip("开启或关闭开机自动启动")
         for btn in (self.theme_btn, self.interval_btn, self.autostart_btn):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setFixedHeight(26)
@@ -861,23 +1030,91 @@ class DetailPopup(QWidget):
         ctrl_row2.addWidget(self.autostart_btn)
         layout.addLayout(ctrl_row2)
 
+        self._all_static_btns = [
+            self.pin_btn,
+            self.close_btn,
+            *self._platform_btns.values(),
+            self.claude_cfg_btn,
+            self.gpt_plus1_btn,
+            self.gpt_limit_btn,
+            self.gpt_cal_btn,
+            self.dock_btn,
+            self.scope_btn,
+            self.refresh_btn,
+            self.theme_btn,
+            self.interval_btn,
+            self.autostart_btn,
+        ]
+
+        # 显式注册 WindowShortcut，确保焦点在子按钮上时按 Esc 也能可靠关闭面板
+        self._esc_shortcut = QShortcut(QKeySequence(Qt.Key.Key_Escape), self)
+        self._esc_shortcut.setContext(Qt.ShortcutContext.WindowShortcut)
+        self._esc_shortcut.activated.connect(self._on_escape_shortcut)
+
+    def is_modal_open(self) -> bool:
+        return bool(self._modal_open or self._active_modal is not None)
+
+    def is_recently_shown(self, grace_sec: float = 0.35) -> bool:
+        return self.isVisible() and (time.monotonic() - self._shown_at_ts) <= grace_sec
+
+    def _restore_focus_after_modal(self) -> None:
+        if self.isVisible() and not self.is_modal_open():
+            self.raise_()
+            self.activateWindow()
+
+    @property
+    def last_dismiss_ts(self) -> float:
+        return self._last_dismiss_ts
+
+    def has_pressed_button(self) -> bool:
+        return any(btn.isDown() for btn in self._all_static_btns)
+
+    def _set_btn_active(self, btn: QPushButton, active: bool) -> None:
+        cur = bool(btn.property("active"))
+        if cur == bool(active):
+            return
+        btn.setProperty("active", bool(active))
+        if not btn.isDown():
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+    def _on_escape_shortcut(self) -> None:
+        if self.is_modal_open():
+            return
+        self._last_dismiss_ts = time.monotonic()
+        self.dismiss_requested.emit()
+
     def _open_claude_dialog(self) -> None:
         if not self._palette:
             return
+        if self._active_modal is not None:
+            self._active_modal.raise_()
+            self._active_modal.activateWindow()
+            return
         self._modal_open = True
+        dlg = ClaudeConfigDialog(self._palette, self)
+        self._active_modal = dlg
         try:
-            dlg = ClaudeConfigDialog(self._palette, self)
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 if dlg.cleared:
                     self.claude_config_cleared.emit()
                 elif dlg.session_key:
                     self.claude_config_saved.emit(dlg.session_key, dlg.org_id)
         finally:
+            self._active_modal = None
             self._modal_open = False
             self._shown_at_ts = time.monotonic()
+            if self.isVisible():
+                self.raise_()
+                self.activateWindow()
+                QTimer.singleShot(0, self._restore_focus_after_modal)
 
     def _open_chatgpt_dialog(self) -> None:
         if not self._palette:
+            return
+        if self._active_modal is not None:
+            self._active_modal.raise_()
+            self._active_modal.activateWindow()
             return
         from .providers.chatgpt import ChatGPTState
 
@@ -894,25 +1131,31 @@ class DetailPopup(QWidget):
                 cur_w_rem = bw.remaining_pct
 
         self._modal_open = True
+        dlg = ChatGPTCalibrateDialog(
+            self._palette,
+            cur_plan=st.plan,
+            cur_short_h=st.short_window_hours,
+            cur_short_limit=st.short_limit,
+            cur_weekly_limit=st.weekly_limit,
+            cur_short_rem_pct=cur_s_rem,
+            cur_weekly_rem_pct=cur_w_rem,
+            parent=self,
+        )
+        self._active_modal = dlg
         try:
-            dlg = ChatGPTCalibrateDialog(
-                self._palette,
-                cur_plan=st.plan,
-                cur_short_h=st.short_window_hours,
-                cur_short_limit=st.short_limit,
-                cur_weekly_limit=st.weekly_limit,
-                cur_short_rem_pct=cur_s_rem,
-                cur_weekly_rem_pct=cur_w_rem,
-                parent=self,
-            )
             if dlg.exec() == QDialog.DialogCode.Accepted:
                 if dlg.reset_requested:
                     self.chatgpt_reset_clicked.emit()
                 elif dlg.result_payload:
                     self.chatgpt_calibrated.emit(dlg.result_payload)
         finally:
+            self._active_modal = None
             self._modal_open = False
             self._shown_at_ts = time.monotonic()
+            if self.isVisible():
+                self.raise_()
+                self.activateWindow()
+                QTimer.singleShot(0, self._restore_focus_after_modal)
 
     def _on_fade_value(self, val: object) -> None:
         self.setWindowOpacity(max(0.0, min(1.0, float(val))))
@@ -935,9 +1178,16 @@ class DetailPopup(QWidget):
             self._overlay_configured = True
             configure_overlay_window(int(self.winId()))
 
+    def hideEvent(self, event: object) -> None:
+        self._fade_anim.stop()
+        self.setWindowOpacity(1.0)
+        super().hideEvent(event)
+
     def keyPressEvent(self, event: object) -> None:
         if event.key() == Qt.Key.Key_Escape:
-            self.dismiss_requested.emit()
+            if not self.is_modal_open():
+                self._last_dismiss_ts = time.monotonic()
+                self.dismiss_requested.emit()
             event.accept()
             return
         super().keyPressEvent(event)
@@ -946,21 +1196,43 @@ class DetailPopup(QWidget):
         super().changeEvent(event)
         if event.type() == QEvent.Type.ActivationChange:
             if (
-                not self._modal_open
+                not self.is_modal_open()
                 and not self.isActiveWindow()
                 and self.isVisible()
                 and self._last_config is not None
                 and not self._last_config.detail_pinned
                 and (time.monotonic() - self._shown_at_ts) > 0.24
             ):
+                self._last_dismiss_ts = time.monotonic()
                 self.dismiss_requested.emit()
 
     def _clear_groups(self) -> None:
+        self._bucket_rows.clear()
         while self.groups_layout.count():
             item = self.groups_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+
+    @staticmethod
+    def _build_groups_signature(
+        snapshot: Optional[QuotaSnapshot],
+        primary_kw: str,
+        platform_id: str,
+        theme_sig: str,
+    ) -> tuple:
+        if snapshot is None:
+            return ("loading", platform_id, theme_sig)
+        if not snapshot.ok:
+            return ("err", platform_id, snapshot.needs_config, snapshot.error, snapshot.hint, theme_sig)
+        grp_sigs = []
+        for g in snapshot.groups:
+            b_sigs = tuple(
+                (b.id, b.window, b.remaining_pct, b.used_pct, b.delta_session, b.reset_time_utc)
+                for b in g.buckets
+            )
+            grp_sigs.append((g.name, g.keyword, g.description, b_sigs))
+        return ("ok", platform_id, primary_kw, theme_sig, tuple(grp_sigs))
 
     def render(
         self,
@@ -981,30 +1253,6 @@ class DetailPopup(QWidget):
         pname = PLATFORM_DISPLAY_NAMES.get(self._active_platform, "AI")
         self.header_title.setText(f"{pname} 算力详情")
 
-        badge_parts: list[str] = []
-        if self._host_kind == "brave" and self._active_platform != "antigravity":
-            badge_parts.append("Brave")
-        elif self._active_platform != "antigravity":
-            badge_parts.append("桌面")
-        if snapshot and snapshot.is_estimated:
-            badge_parts.append("估算")
-        if badge_parts:
-            self.source_badge.setText(" · ".join(badge_parts))
-            self.source_badge.setStyleSheet(
-                f"background: {palette.btn_bg}; color: {palette.text_secondary}; "
-                f"border: 1px solid {palette.card_border}; border-radius: 5px; font-size: 10px; padding: 1px 5px;"
-            )
-            self.source_badge.show()
-        else:
-            self.source_badge.hide()
-
-        self._shadow_fx.setColor(QColor(0, 0, 0, 145 if palette.is_dark else 58))
-        self.container.setStyleSheet(
-            f"#detailContainer {{ background: {palette.panel_bg}; border: 1px solid {palette.panel_border}; border-radius: 13px; }}"
-        )
-        self.header_title.setStyleSheet(
-            f"color: {palette.text_primary}; font-size: 13px; font-weight: 700; background: transparent;"
-        )
         if refreshing:
             self.sync_lbl.setText("正在同步...")
         elif snapshot and snapshot.ok and snapshot.stale:
@@ -1015,7 +1263,42 @@ class DetailPopup(QWidget):
             self.sync_lbl.setText("待配置")
         else:
             self.sync_lbl.setText("连接异常")
-        self.sync_lbl.setStyleSheet(f"color: {palette.text_muted}; font-size: 11px; background: transparent;")
+
+        # 模态弹窗开启或用户正在按下按钮时，不修改样式表也不销毁重建任何子控件
+        if self.is_modal_open() or self.has_pressed_button():
+            return
+
+        theme_sig = f"{palette.name}:{palette.panel_bg}:{palette.text_primary}"
+        theme_changed = theme_sig != self._last_theme_sig
+        if theme_changed:
+            self._last_theme_sig = theme_sig
+            self._shadow_fx.setColor(QColor(0, 0, 0, 145 if palette.is_dark else 58))
+            self.container.setStyleSheet(_build_detail_container_stylesheet(palette))
+            self.header_title.setStyleSheet(
+                f"color: {palette.text_primary}; font-size: 13px; font-weight: 700; background: transparent;"
+            )
+            self.sync_lbl.setStyleSheet(f"color: {palette.text_muted}; font-size: 11px; background: transparent;")
+            self.claude_note_lbl.setStyleSheet(
+                f"color: {palette.text_muted}; font-size: 10.5px; background: transparent;"
+            )
+
+        badge_parts: list[str] = []
+        if self._host_kind == "brave" and self._active_platform != "antigravity":
+            badge_parts.append("Brave")
+        elif self._active_platform != "antigravity":
+            badge_parts.append("桌面")
+        if snapshot and snapshot.is_estimated:
+            badge_parts.append("估算")
+        if badge_parts:
+            self.source_badge.setText(" · ".join(badge_parts))
+            if theme_changed or not self.source_badge.isVisible():
+                self.source_badge.setStyleSheet(
+                    f"background: {palette.btn_bg}; color: {palette.text_secondary}; "
+                    f"border: 1px solid {palette.card_border}; border-radius: 5px; font-size: 10px; padding: 1px 5px;"
+                )
+            self.source_badge.show()
+        else:
+            self.source_badge.hide()
 
         banner_text = ""
         if snapshot and snapshot.ok and snapshot.stale:
@@ -1041,24 +1324,14 @@ class DetailPopup(QWidget):
         else:
             self.stale_banner.hide()
 
-        def _btn_style(active: bool = False) -> str:
-            bg = palette.btn_active_bg if active else palette.btn_bg
-            fg = palette.btn_active_text if active else palette.text_secondary
-            return (
-                f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {palette.card_border}; "
-                f"border-radius: 7px; font-size: 11px; padding: 2px 6px; }}"
-                f"QPushButton:hover {{ background: {palette.btn_hover}; color: {palette.text_primary}; }}"
-            )
-
         for pid, pbtn in self._platform_btns.items():
-            pbtn.setStyleSheet(_btn_style(pid == self._active_platform))
+            self._set_btn_active(pbtn, pid == self._active_platform)
 
         if self._active_platform == "claude":
             self.provider_bar.show()
             self.claude_cfg_btn.show()
             self.claude_note_lbl.show()
-            self.claude_cfg_btn.setStyleSheet(_btn_style(bool(snapshot and snapshot.needs_config)))
-            self.claude_note_lbl.setStyleSheet(f"color: {palette.text_muted}; font-size: 10.5px; background: transparent;")
+            self._set_btn_active(self.claude_cfg_btn, bool(snapshot and snapshot.needs_config))
             self.gpt_plus1_btn.hide()
             self.gpt_limit_btn.hide()
             self.gpt_cal_btn.hide()
@@ -1068,27 +1341,44 @@ class DetailPopup(QWidget):
             self.claude_note_lbl.hide()
             for btn in (self.gpt_plus1_btn, self.gpt_limit_btn, self.gpt_cal_btn):
                 btn.show()
-                btn.setStyleSheet(_btn_style(False))
+                self._set_btn_active(btn, False)
         else:
             self.provider_bar.hide()
 
-        self.pin_btn.setText("◉" if config.detail_pinned else "○")
-        self.pin_btn.setStyleSheet(_btn_style(config.detail_pinned))
-        self.close_btn.setStyleSheet(_btn_style(False))
+        self.pin_btn.setText("◉ 已固定" if config.detail_pinned else "○ 固定")
+        self.pin_btn.setToolTip(
+            "已固定面板（点击取消固定，失焦时将自动收起）"
+            if config.detail_pinned
+            else "点击固定面板（失焦时不会自动收起）"
+        )
+        self._set_btn_active(self.pin_btn, config.detail_pinned)
+        self._set_btn_active(self.close_btn, False)
+
         self.dock_btn.setText("◎ 居中磁吸" if config.dock_mode == "dock" else "◇ 自由悬浮")
-        self.dock_btn.setStyleSheet(_btn_style(config.dock_mode == "dock"))
+        self._set_btn_active(self.dock_btn, config.dock_mode == "dock")
         self.scope_btn.setText(FOLLOW_MODE_LABELS.get(config.follow_mode, "◈ 跟随全部 AI"))
-        self.scope_btn.setStyleSheet(_btn_style(config.follow_mode != FOLLOW_ALWAYS))
-        self.refresh_btn.setStyleSheet(_btn_style(False))
+        self._set_btn_active(self.scope_btn, config.follow_mode != FOLLOW_ALWAYS)
+
+        self.refresh_btn.setEnabled(not refreshing)
+        self.refresh_btn.setText("↻ 刷新中..." if refreshing else "↻ 立即刷新")
+        self._set_btn_active(self.refresh_btn, False)
 
         theme_names = {"auto": "自动(随软件)", "dark": "深色", "light": "浅色"}
         self.theme_btn.setText(f"◑ {theme_names.get(config.theme, '自动')}")
-        self.theme_btn.setStyleSheet(_btn_style(config.theme == "auto"))
+        self._set_btn_active(self.theme_btn, config.theme == "auto")
         self.interval_btn.setText(f"◷ {config.refresh_seconds}秒")
-        self.interval_btn.setStyleSheet(_btn_style(False))
+        self._set_btn_active(self.interval_btn, False)
         self.autostart_btn.setText("↗ 自启: 开" if config.autostart else "↗ 自启: 关")
-        self.autostart_btn.setStyleSheet(_btn_style(config.autostart))
+        self._set_btn_active(self.autostart_btn, config.autostart)
 
+        primary_kw = config.get_primary_group(self._active_platform)
+        groups_sig = self._build_groups_signature(snapshot, primary_kw, self._active_platform, theme_sig)
+        if groups_sig == self._last_groups_sig:
+            for row_widget, bucket_obj in self._bucket_rows:
+                row_widget.update_countdown(bucket_obj, now_utc)
+            return
+
+        self._last_groups_sig = groups_sig
         self._clear_groups()
         if not snapshot:
             lbl = QLabel(f"正在读取 {pname} 算力数据...")
@@ -1104,9 +1394,9 @@ class DetailPopup(QWidget):
             lbl.setStyleSheet(f"color: {color}; font-size: 12px; padding: 8px; background: transparent;")
             self.groups_layout.addWidget(lbl)
         else:
-            primary_grp = snapshot.find_primary_group(config.get_primary_group(self._active_platform))
+            primary_grp = snapshot.find_primary_group(primary_kw)
             for g in snapshot.groups:
-                grp_box = QWidget(self)
+                grp_box = QWidget(self.container)
                 grp_l = QVBoxLayout(grp_box)
                 grp_l.setContentsMargins(0, 0, 0, 0)
                 grp_l.setSpacing(5)
@@ -1120,13 +1410,14 @@ class DetailPopup(QWidget):
 
                 is_primary = primary_grp is not None and g.name == primary_grp.name
                 pin_grp_btn = QPushButton("● 顶栏主显" if is_primary else "设为顶栏")
+                pin_grp_btn.setProperty("grpPin", True)
+                pin_grp_btn.setProperty("active", bool(is_primary))
                 pin_grp_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-                pin_grp_btn.setFixedHeight(20)
-                pin_grp_btn.setStyleSheet(
-                    f"QPushButton {{ background: {palette.btn_active_bg if is_primary else palette.btn_bg}; "
-                    f"color: {palette.btn_active_text if is_primary else palette.text_muted}; "
-                    f"border: 1px solid {palette.card_border}; border-radius: 6px; font-size: 10px; padding: 1px 7px; }}"
-                    f"QPushButton:hover {{ background: {palette.btn_hover}; color: {palette.text_primary}; }}"
+                pin_grp_btn.setFixedHeight(22)
+                pin_grp_btn.setToolTip(
+                    "当前已在顶部胶囊主显该模型分组"
+                    if is_primary
+                    else "将该模型分组设为顶部胶囊主显"
                 )
                 kw = g.keyword
                 pin_grp_btn.clicked.connect(lambda _checked=False, k=kw: self.select_primary_group_clicked.emit(k))
@@ -1143,6 +1434,7 @@ class DetailPopup(QWidget):
                 for b in g.buckets:
                     row = BucketRowWidget(bar_kind=b.window.lower(), parent=grp_box)
                     row.update_bucket(b, palette, now_utc)
+                    self._bucket_rows.append((row, b))
                     grp_l.addWidget(row)
 
                 self.groups_layout.addWidget(grp_box)
@@ -1167,6 +1459,7 @@ class TopBarHud(QWidget):
     target_window_changed = Signal(int)
     window_motion_detected = Signal()
     platform_changed = Signal(str)
+    interval_changed = Signal(int)
     claude_config_updated = Signal(str, str)
     claude_config_cleared = Signal()
     chatgpt_record_clicked = Signal()
@@ -1191,6 +1484,7 @@ class TopBarHud(QWidget):
 
         self._hovered = False
         self._dragging = False
+        self._detail_was_visible_on_press = False
         self._press_global = QPoint()
         self._drag_offset = QPoint()
         self._moved_during_drag = False
@@ -1256,6 +1550,7 @@ class TopBarHud(QWidget):
         )
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
+        self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMinimumSize(HUD_WIDTH, HUD_HEIGHT)
@@ -1389,13 +1684,16 @@ class TopBarHud(QWidget):
             self._sampled_hex,
             allow_host_file=(self.active_platform == "antigravity"),
         )
-        changed = (new_pal.is_dark != self.palette.is_dark) or (new_pal.pill_bg_hex != self.palette.pill_bg_hex)
+        same_polarity = new_pal.is_dark == self.palette.is_dark
+        color_diff = hex_color_distance(new_pal.pill_bg_hex, self.palette.pill_bg_hex)
+        if same_polarity and color_diff < 16.0:
+            return False
         self.palette = new_pal
         sig = f"theme={new_pal.name}(host={new_pal.host_surface_hex},pill={new_pal.pill_bg_hex})"
         if sig != self._last_theme_log:
             self._last_theme_log = sig
             logger.info("Theme synchronized: %s", sig)
-        return changed
+        return True
 
     def _render_detail(self) -> None:
         view_pid = self.current_view_platform()
@@ -1483,9 +1781,11 @@ class TopBarHud(QWidget):
         self._sync_palette()
         self.update()
         self.update_dock_position()
-        if self.detail.isVisible():
+        if self.detail.isVisible() and not self.detail.is_modal_open():
+            old_size = self.detail.size()
             self._render_detail()
-            self._position_detail()
+            if self.detail.size() != old_size:
+                self._position_detail()
 
     def paintEvent(self, _event: object) -> None:
         painter = QPainter(self)
@@ -1807,7 +2107,7 @@ class TopBarHud(QWidget):
         return cx, cy
 
     def update_dock_position(self, fast: bool = False, force_animate: bool = False, force_pulse: bool = False) -> None:
-        if self._dragging:
+        if self._dragging or self.detail.is_modal_open():
             return
 
         now_ts = time.monotonic()
@@ -1815,6 +2115,7 @@ class TopBarHud(QWidget):
             self.config.theme == "auto"
             and not fast
             and not self._host_movesize_active
+            and not self.detail.isVisible()
             and (now_ts - self._last_color_sample_ts >= 1.5)
         )
         excl = None
@@ -1882,11 +2183,15 @@ class TopBarHud(QWidget):
             if self.detail.isVisible():
                 self._render_detail()
 
-        detail_active = self.detail.isVisible() and (self.detail.isActiveWindow() or self.detail._modal_open)
+        detail_active = self.detail.isVisible() and (
+            self.detail.isActiveWindow()
+            or self.detail.is_modal_open()
+            or self.detail.is_recently_shown(0.35)
+        )
         if not should_show_hud_for_window(win, self.config.follow_mode, fg_is_self, detail_active):
             if self.isVisible():
                 self.hide()
-            if self.detail.isVisible() and not self.config.detail_pinned and not self.detail._modal_open:
+            if self.detail.isVisible() and not self.config.detail_pinned and not self.detail.is_modal_open():
                 self.detail.hide()
             return
 
@@ -1992,11 +2297,13 @@ class TopBarHud(QWidget):
         return QPoint(dx, dy)
 
     def _position_detail(self) -> None:
-        self.detail.move(self._compute_detail_pos())
+        target = self._compute_detail_pos()
+        if self.detail.pos() != target:
+            self.detail.move(target)
 
     def toggle_detail(self) -> None:
         if self.detail.isVisible():
-            self.detail.hide()
+            self.hide_detail()
         else:
             self._render_detail()
             pos = self._compute_detail_pos()
@@ -2007,7 +2314,9 @@ class TopBarHud(QWidget):
         self.detail.hide()
 
     def hide_detail(self) -> None:
-        """点击面板关闭按钮：隐藏面板并解除固定"""
+        """点击面板关闭按钮：停止动画、隐藏面板并解除固定"""
+        self.detail._fade_anim.stop()
+        self.detail.setWindowOpacity(1.0)
         if self.config.detail_pinned:
             self.config.detail_pinned = False
             self.config.save()
@@ -2052,6 +2361,7 @@ class TopBarHud(QWidget):
         cur = self.config.refresh_seconds if self.config.refresh_seconds in order else 60
         self.config.refresh_seconds = order[(order.index(cur) + 1) % len(order)]
         self.config.save()
+        self.interval_changed.emit(self.config.refresh_seconds)
         if self.detail.isVisible():
             self._render_detail()
 
@@ -2069,6 +2379,14 @@ class TopBarHud(QWidget):
         if self.detail.isVisible():
             self._render_detail()
 
+    def hideEvent(self, event: object) -> None:
+        self._dragging = False
+        self._moved_during_drag = False
+        self._magnet_pull = 0.0
+        self._drag_will_snap = False
+        self._hovered = False
+        super().hideEvent(event)
+
     def enterEvent(self, _event: object) -> None:
         self._hovered = True
         self.update()
@@ -2082,6 +2400,7 @@ class TopBarHud(QWidget):
             self._geom_anim.stop()
             self._dragging = True
             self._moved_during_drag = False
+            self._detail_was_visible_on_press = self.detail.isVisible()
             self._magnet_pull = 0.0
             self._drag_will_snap = False
             self._press_global = event.globalPosition().toPoint()
@@ -2155,7 +2474,11 @@ class TopBarHud(QWidget):
                 if self.detail.isVisible():
                     self._render_detail()
             else:
-                self.toggle_detail()
+                just_dismissed = (time.monotonic() - self.detail.last_dismiss_ts) < 0.25
+                if self._detail_was_visible_on_press or just_dismissed:
+                    self.hide_detail()
+                else:
+                    self.toggle_detail()
             event.accept()
 
     def _show_context_menu(self, pos: QPoint) -> None:

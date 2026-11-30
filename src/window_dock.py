@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import re
 import sys
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -144,13 +145,13 @@ def should_show_hud_for_window(
     detail_active: bool,
 ) -> bool:
     """根据三态跟随模式决定当前胶囊是否应该显示"""
-    if follow_mode == "always":
+    if follow_mode == "always" or detail_active:
         return True
     if win is None or win.is_minimized:
         return False
     if follow_mode == "all_ai":
-        return bool(win.is_foreground or fg_is_self or detail_active)
-    return bool(win.is_foreground or fg_is_self or detail_active or not win.is_top_occluded)
+        return bool(win.is_foreground or fg_is_self)
+    return bool(win.is_foreground or fg_is_self or not win.is_top_occluded)
 
 
 def is_topbar_occluded_by_rects(
@@ -366,6 +367,12 @@ if sys.platform == "win32":
     WS_EX_LAYERED = 0x00080000
     LWA_ALPHA = 0x00000002
     MONITOR_DEFAULTTONEAREST = 2
+    HWND_TOPMOST = -1
+    SWP_NOSIZE = 0x0001
+    SWP_NOMOVE = 0x0002
+    SWP_NOACTIVATE = 0x0010
+    SWP_SHOWWINDOW = 0x0040
+    SRCCOPY = 0x00CC0020
 
     EVENT_SYSTEM_FOREGROUND = 0x0003
     EVENT_SYSTEM_MOVESIZESTART = 0x000A
@@ -441,6 +448,40 @@ if sys.platform == "win32":
         ctypes.POINTER(wintypes.DWORD),
     ]
     _user32.GetLayeredWindowAttributes.restype = wintypes.BOOL
+    _user32.SetWindowPos.argtypes = [
+        wintypes.HWND,
+        wintypes.HWND,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.UINT,
+    ]
+    _user32.SetWindowPos.restype = wintypes.BOOL
+    _gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+    _gdi32.CreateCompatibleDC.restype = wintypes.HDC
+    _gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    _gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+    _gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+    _gdi32.SelectObject.restype = wintypes.HGDIOBJ
+    _gdi32.BitBlt.argtypes = [
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.HDC,
+        ctypes.c_int,
+        ctypes.c_int,
+        wintypes.DWORD,
+    ]
+    _gdi32.BitBlt.restype = wintypes.BOOL
+    _gdi32.GetPixel.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+    _gdi32.GetPixel.restype = wintypes.COLORREF
+    _gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+    _gdi32.DeleteObject.restype = wintypes.BOOL
+    _gdi32.DeleteDC.argtypes = [wintypes.HDC]
+    _gdi32.DeleteDC.restype = wintypes.BOOL
 
     if hasattr(_user32, "GetWindowLongPtrW"):
         _get_window_long = _user32.GetWindowLongPtrW
@@ -558,7 +599,7 @@ if sys.platform == "win32":
         width: int,
         exclude_phys_rect: Optional[tuple[int, int, int, int]] = None,
     ) -> Optional[str]:
-        """从宿主顶栏空白处采样真实中性背景 RGB（避开自身 HUD 矩形及彩色按钮）"""
+        """从宿主顶栏空白处采样真实中性背景 RGB（单像素 BitBlt 降开销，避开自身 HUD 矩形及彩色按钮）"""
         if width < 300:
             return None
         sample_y = top + 18
@@ -567,13 +608,22 @@ if sys.platform == "win32":
         hdc = _user32.GetDC(0)
         if not hdc:
             return None
+        mem_dc = 0
+        bmp = 0
+        old_obj = 0
         try:
+            mem_dc = _gdi32.CreateCompatibleDC(hdc)
+            bmp = _gdi32.CreateCompatibleBitmap(hdc, 1, 1) if mem_dc else 0
+            if mem_dc and bmp:
+                old_obj = _gdi32.SelectObject(mem_dc, bmp)
             for cx in candidate_xs:
                 if exclude_phys_rect:
                     el, et, er, eb = exclude_phys_rect
                     if el <= cx <= er and et <= sample_y <= eb:
                         continue
-                colorref = int(_gdi32.GetPixel(hdc, cx, sample_y))
+                colorref = -1
+                if mem_dc and bmp and _gdi32.BitBlt(mem_dc, 0, 0, 1, 1, hdc, cx, sample_y, SRCCOPY):
+                    colorref = int(_gdi32.GetPixel(mem_dc, 0, 0))
                 if colorref < 0 or colorref == CLR_INVALID:
                     continue
                 r = colorref & 0xFF
@@ -584,6 +634,12 @@ if sys.platform == "win32":
                 return f"#{r:02X}{g:02X}{b:02X}"
             return None
         finally:
+            if mem_dc and old_obj:
+                _gdi32.SelectObject(mem_dc, old_obj)
+            if bmp:
+                _gdi32.DeleteObject(bmp)
+            if mem_dc:
+                _gdi32.DeleteDC(mem_dc)
             _user32.ReleaseDC(0, hdc)
 
     def _build_win_info(
@@ -932,7 +988,9 @@ if sys.platform == "win32":
             self._cb_ref = _WINEVENTPROC(_win_event_proc)
             flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS
             ranges = (
-                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND),
+                (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
+                (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
                 (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
                 (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
             )
@@ -952,23 +1010,45 @@ if sys.platform == "win32":
             self._cb_ref = None
             self._user_callback = None
 
-    def configure_overlay_window(_win_id: int) -> None:
-        """Windows 端使用 Qt 原生 Tool + WA_ShowWithoutActivating 即可稳定协同"""
+    def configure_overlay_window(win_id: int, elevated: bool = False) -> None:
+        """Windows 端：基础悬浮层沿用 Qt 原生策略；二级弹窗(elevated=True)强制 HWND_TOPMOST 防止被父悬浮窗遮挡"""
+        if not win_id or not elevated:
+            return None
+        try:
+            _user32.SetWindowPos(
+                wintypes.HWND(int(win_id)),
+                wintypes.HWND(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+            )
+        except Exception:
+            pass
         return None
 
 
 elif sys.platform == "darwin":
+    _MAC_SCR_PERM_TS: float = 0.0
+    _MAC_SCR_PERM_VAL: bool = True
+
     def has_screen_recording_permission() -> bool:
-        """探测 macOS 是否已授予屏幕录制权限（用于读取 Brave 等外部窗口标题）"""
+        """探测 macOS 是否已授予屏幕录制权限（10 秒 TTL 缓存，用于读取 Brave 等外部窗口标题）"""
+        global _MAC_SCR_PERM_TS, _MAC_SCR_PERM_VAL
+        now_ts = time.monotonic()
+        if _MAC_SCR_PERM_TS > 0.0 and (now_ts - _MAC_SCR_PERM_TS) < 10.0:
+            return _MAC_SCR_PERM_VAL
         try:
             import Quartz
 
             fn = getattr(Quartz, "CGPreflightScreenCaptureAccess", None)
-            if callable(fn):
-                return bool(fn())
-            return True
+            val = bool(fn()) if callable(fn) else True
         except Exception:
-            return True
+            val = True
+        _MAC_SCR_PERM_TS = now_ts
+        _MAC_SCR_PERM_VAL = val
+        return val
 
     def _get_macos_screen_rects(
         cx: int, cy: int
@@ -1132,27 +1212,33 @@ elif sys.platform == "darwin":
                 self._observer = None
             self._user_callback = None
 
-    def configure_overlay_window(win_id: int) -> None:
-        """macOS 下允许 HUD 悬浮窗跟随进入全屏 Space 并保持浮在顶栏之上"""
+    def configure_overlay_window(win_id: int, elevated: bool = False) -> None:
+        """macOS 下允许 HUD 悬浮窗及二级弹窗跟随进入全屏 Space 并保持正确层级与键盘焦点"""
         if not win_id:
             return
         try:
             import objc
-            from AppKit import (
-                NSFloatingWindowLevel,
-                NSWindowCollectionBehaviorCanJoinAllSpaces,
-                NSWindowCollectionBehaviorFullScreenAuxiliary,
-            )
+            import AppKit
 
             ns_view = objc.objc_object(c_void_p=int(win_id))
             ns_win = ns_view.window() if ns_view is not None else None
             if ns_win is not None:
                 behavior = (
-                    NSWindowCollectionBehaviorCanJoinAllSpaces
-                    | NSWindowCollectionBehaviorFullScreenAuxiliary
+                    AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+                    | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
                 )
                 ns_win.setCollectionBehavior_(behavior)
-                ns_win.setLevel_(NSFloatingWindowLevel)
+                if elevated:
+                    level = getattr(
+                        AppKit,
+                        "NSPopUpMenuWindowLevel",
+                        AppKit.NSFloatingWindowLevel + 1,
+                    )
+                    ns_win.setLevel_(level)
+                    AppKit.NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+                    ns_win.makeKeyAndOrderFront_(None)
+                else:
+                    ns_win.setLevel_(AppKit.NSFloatingWindowLevel)
         except Exception:
             pass
 
@@ -1209,5 +1295,5 @@ else:
         def stop(self) -> None:
             return None
 
-    def configure_overlay_window(_win_id: int) -> None:
+    def configure_overlay_window(_win_id: int, elevated: bool = False) -> None:
         return None
