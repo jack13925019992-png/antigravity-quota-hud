@@ -195,9 +195,7 @@ class UiInteractionsTest(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(cfg.dock_mode, "dock")
 
-        # 2. 跟随全部 AI 三态切换
-        QTest.mouseClick(d.scope_btn, Qt.MouseButton.LeftButton)
-        self.app.processEvents()
+        # 2. 跟随模式三态切换（默认 antigravity_only -> always -> all_ai -> antigravity_only）
         self.assertEqual(cfg.follow_mode, FOLLOW_ANTIGRAVITY_ONLY)
         QTest.mouseClick(d.scope_btn, Qt.MouseButton.LeftButton)
         self.app.processEvents()
@@ -205,6 +203,9 @@ class UiInteractionsTest(unittest.TestCase):
         QTest.mouseClick(d.scope_btn, Qt.MouseButton.LeftButton)
         self.app.processEvents()
         self.assertEqual(cfg.follow_mode, FOLLOW_ALL_AI)
+        QTest.mouseClick(d.scope_btn, Qt.MouseButton.LeftButton)
+        self.app.processEvents()
+        self.assertEqual(cfg.follow_mode, FOLLOW_ANTIGRAVITY_ONLY)
 
         # 3. 立即刷新加载态与防连点禁用态
         refresh_hits: list[int] = []
@@ -408,6 +409,39 @@ class UiInteractionsTest(unittest.TestCase):
         detect_system_dark(force_refresh=False)
         configure_overlay_window(0, elevated=False)
         configure_overlay_window(0, elevated=True)
+        configure_overlay_window(0, elevated=False, non_activating=True)
+
+    def test_zero_auto_expand_on_attach_and_refresh(self) -> None:
+        cfg = HudConfig()
+        hud = TopBarHud(cfg)
+        agy_win = TargetWindowInfo(
+            left=867,
+            top=46,
+            right=1720,
+            bottom=1048,
+            title="Antigravity",
+            process_name="antigravity",
+            is_foreground=True,
+            is_minimized=False,
+            hwnd=312,
+            is_physical_px=False,
+            platform_id="antigravity",
+            host_kind="desktop",
+        )
+        with patch("src.hud_window.find_target_window", return_value=(agy_win, False)):
+            hud.update_dock_position()
+            hud.update_snapshot(_make_sample_snapshot("antigravity"), "antigravity")
+            self.app.processEvents()
+            self.assertTrue(hud.isVisible())
+            self.assertFalse(hud.detail.isVisible())
+
+        # 切到其他应用时胶囊与详情均隐藏
+        with patch("src.hud_window.find_target_window", return_value=(None, False)):
+            hud.update_dock_position()
+            self.app.processEvents()
+            self.assertFalse(hud.isVisible())
+            self.assertFalse(hud.detail.isVisible())
+        hud.close()
 
 
 if __name__ == "__main__":

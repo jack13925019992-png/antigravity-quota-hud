@@ -128,8 +128,15 @@ class MultiTargetWindowTest(unittest.TestCase):
         self.assertFalse(should_show_hud_for_window(None, FOLLOW_ALL_AI, False, False))
         # 用户点击胶囊自己时保持不闪退
         self.assertTrue(should_show_hud_for_window(bg_brave_claude, FOLLOW_ALL_AI, True, False))
-        # 仅随反重力：后台分屏不遮挡保持原体验
-        self.assertTrue(should_show_hud_for_window(bg_antigravity, FOLLOW_ANTIGRAVITY_ONLY, False, False))
+        # 仅随反重力：切离反重力（后台未激活）必须立刻隐藏，前台才显示
+        self.assertFalse(should_show_hud_for_window(bg_antigravity, FOLLOW_ANTIGRAVITY_ONLY, False, False))
+        fg_antigravity = TargetWindowInfo(
+            left=0, top=0, right=1000, bottom=800,
+            title="Antigravity", process_name="antigravity.exe",
+            is_foreground=True, is_minimized=False, is_top_occluded=False,
+            platform_id="antigravity",
+        )
+        self.assertTrue(should_show_hud_for_window(fg_antigravity, FOLLOW_ANTIGRAVITY_ONLY, False, False))
         # 常驻显示：无目标窗也显示
         self.assertTrue(should_show_hud_for_window(None, FOLLOW_ALWAYS, False, False))
 
@@ -196,7 +203,7 @@ class MultiTargetWindowTest(unittest.TestCase):
                 encoding="utf-8",
             )
             c1 = HudConfig.load(p1)
-            self.assertEqual(c1.follow_mode, FOLLOW_ALL_AI)
+            self.assertEqual(c1.follow_mode, FOLLOW_ANTIGRAVITY_ONLY)
             self.assertEqual(c1.get_primary_group("antigravity"), "claude")
 
             p2 = Path(td) / "legacy_false.json"
@@ -205,11 +212,11 @@ class MultiTargetWindowTest(unittest.TestCase):
             self.assertEqual(c2.follow_mode, FOLLOW_ALWAYS)
             self.assertFalse(c2.only_with_antigravity)
 
-            self.assertEqual(c1.cycle_follow_mode(), FOLLOW_ANTIGRAVITY_ONLY)
-            self.assertTrue(c1.only_with_antigravity)
             self.assertEqual(c1.cycle_follow_mode(), FOLLOW_ALWAYS)
             self.assertFalse(c1.only_with_antigravity)
             self.assertEqual(c1.cycle_follow_mode(), FOLLOW_ALL_AI)
+            self.assertTrue(c1.only_with_antigravity)
+            self.assertEqual(c1.cycle_follow_mode(), FOLLOW_ANTIGRAVITY_ONLY)
 
 
 if __name__ == "__main__":

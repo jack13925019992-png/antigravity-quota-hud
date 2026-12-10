@@ -76,7 +76,7 @@ def set_autostart(enabled: bool) -> bool:
                     "RunAtLoad": True,
                     "KeepAlive": False,
                     "EnvironmentVariables": {
-                        "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
+                        "PATH": f"{Path.home()}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
                     },
                 }
                 with plist.open("wb") as f:

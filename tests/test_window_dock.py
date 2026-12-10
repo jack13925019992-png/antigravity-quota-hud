@@ -35,17 +35,28 @@ class MagneticDockAndScalingTest(unittest.TestCase):
         left_margin = hx - 960
         right_margin = (960 + 960) - (hx + HUD_WIDTH)
         self.assertEqual(left_margin, right_margin)
-        self.assertEqual(hx, 1322)
-        self.assertEqual(hy, 5)
+        self.assertEqual(hx, 960 + (960 - HUD_WIDTH) // 2)
+        self.assertEqual(hy, (38 - HUD_HEIGHT) // 2)
         self.assertGreaterEqual(left_margin, 220)
         self.assertGreaterEqual(right_margin, 360)
 
-        # macOS 960px 窗口：同样严格居于整个窗口正中心
+        # macOS 1728px 宽窗：严格居于整个窗口正中心且避开左右安全区
         mx, my = compute_dock_geometry(
-            100, 25, 960, hud_w=HUD_WIDTH, hud_h=HUD_HEIGHT, platform_name="darwin"
+            0, 37, 1728, hud_w=HUD_WIDTH, hud_h=HUD_HEIGHT, platform_name="darwin"
         )
-        self.assertEqual(mx - 100, (100 + 960) - (mx + HUD_WIDTH))
-        self.assertEqual(my, 30)
+        self.assertEqual(mx, (1728 - HUD_WIDTH) // 2)
+        self.assertGreaterEqual(mx, 390)
+        self.assertLessEqual(mx + HUD_WIDTH, 1728 - 155)
+        self.assertEqual(my, 37 + (38 - HUD_HEIGHT) // 2)
+
+    def test_macos_split_screen_title_non_occlusion_and_y_offset(self) -> None:
+        # macOS 853px 分屏窗口（X=867, Y=46）：正中会压住左侧对话标题，自动向右微调至安全空白区居中
+        sx, sy = compute_dock_geometry(
+            867, 46, 853, hud_w=HUD_WIDTH, hud_h=HUD_HEIGHT, platform_name="darwin", dock_offset_y=-2
+        )
+        self.assertGreaterEqual(sx, 867 + 390)
+        self.assertLessEqual(sx + HUD_WIDTH, 867 + 853 - 155)
+        self.assertEqual(sy, 46 + (38 - HUD_HEIGHT) // 2 - 2)
 
     def test_full_window_proportional_scaling_and_centering(self) -> None:
         # 常规/半屏窗口严格保持 236x28
@@ -60,10 +71,10 @@ class MagneticDockAndScalingTest(unittest.TestCase):
         self.assertLessEqual(h_wide, 30)
         self.assertGreater(s_wide, 1.0)
 
-        # 1080p 最大化/全屏窗口：自动按比例微放大至 276x32
+        # 1080p 最大化/全屏窗口：自动按比例微放大至 HUD_FULL_WIDTH x HUD_FULL_HEIGHT
         w_max, h_max, s_max = compute_hud_size(1920, 1040, 1920, 1040, True, False)
         self.assertEqual((w_max, h_max), (HUD_FULL_WIDTH, HUD_FULL_HEIGHT))
-        self.assertAlmostEqual(s_max, 1.169, places=2)
+        self.assertAlmostEqual(s_max, round(HUD_FULL_WIDTH / float(HUD_WIDTH), 3), places=2)
 
         # 超宽/高分辨率全屏封顶不超过上限
         w_4k, h_4k, _ = compute_hud_size(2560, 1440, 2560, 1440, True, True)
@@ -76,7 +87,7 @@ class MagneticDockAndScalingTest(unittest.TestCase):
             0, 0, 1920, hud_w=w_max, hud_h=h_max, platform_name="win32", is_maximized=True
         )
         self.assertEqual(fx, (1920 - w_max) // 2)
-        self.assertEqual(fy, 3)
+        self.assertEqual(fy, (38 - h_max) // 2)
         self.assertLessEqual(fy + h_max, 38)
 
     def test_narrow_window_fallback_still_centered(self) -> None:
@@ -140,10 +151,10 @@ class MagneticDockAndScalingTest(unittest.TestCase):
         )
 
     def test_twin_track_symmetry_and_color_decoupling(self) -> None:
-        # 基准 236x28：等宽双生光纤轨严格等高 2.5px，不溢出底边
+        # 基准 208x22：等宽双生光纤轨严格等高 1.8px，不溢出底边
         base_layout = compute_twin_track_layout(HUD_WIDTH, HUD_HEIGHT)
         self.assertEqual(base_layout["track_h"], TWIN_TRACK_HEIGHT_BASE)
-        self.assertGreater(base_layout["track_gap"], 1.5)
+        self.assertGreater(base_layout["track_gap"], 1.0)
         self.assertLess(base_layout["bottom_y"], HUD_HEIGHT - 1.5)
         self.assertAlmostEqual(
             base_layout["wk_y"] - (base_layout["main_y"] + base_layout["track_h"]),

@@ -87,10 +87,16 @@ def verify_geometry_non_occlusion() -> None:
     left_margin = hx - win_left
     right_margin = (win_left + win_width) - (hx + HUD_WIDTH)
 
-    assert HUD_WIDTH == 236 and HUD_HEIGHT == 28, f"基准胶囊尺寸异常: {HUD_WIDTH}x{HUD_HEIGHT}"
+    assert HUD_WIDTH == 208 and HUD_HEIGHT == 22, f"基准胶囊尺寸异常: {HUD_WIDTH}x{HUD_HEIGHT}"
     assert left_margin >= 220, f"左侧保留区不足 220px: 实际={left_margin}px"
     assert right_margin >= 360, f"右侧保留区不足 360px（可能遮挡 Open IDE）: 实际={right_margin}px"
     assert abs(left_margin - right_margin) <= 1, f"半屏未以整个窗口居中: L={left_margin}, R={right_margin}"
+
+    # 同步校验 macOS 分屏标题区防遮挡
+    mx, my = compute_dock_geometry(867, 46, 853, hud_w=HUD_WIDTH, hud_h=HUD_HEIGHT, platform_name="darwin")
+    assert mx - 867 >= 390, f"macOS 分屏左侧标题避让不足: {mx - 867}"
+    assert (867 + 853) - (mx + HUD_WIDTH) >= 155, "macOS 分屏右侧安全边距不足"
+    assert my + HUD_HEIGHT <= 46 + 38, "macOS 胶囊纵向超出标题栏"
 
     fw, fh, fscale = compute_hud_size(1920, 1040, 1920, 1040, is_maximized=True, is_fullscreen=False)
     fx, fy = compute_dock_geometry(0, 0, 1920, hud_w=fw, hud_h=fh, platform_name="win32", is_maximized=True)
@@ -138,9 +144,9 @@ def verify_data_conservation_and_monotonic_bar() -> None:
 def verify_twin_track_symmetry_and_decoupling() -> None:
     base_l = compute_twin_track_layout(HUD_WIDTH, HUD_HEIGHT)
     full_l = compute_twin_track_layout(HUD_FULL_WIDTH, HUD_FULL_HEIGHT)
-    assert base_l["track_h"] == TWIN_TRACK_HEIGHT_BASE == 2.5, f"基准双轨高度异常: {base_l}"
-    assert base_l["bottom_y"] <= HUD_HEIGHT - 2.0, f"基准双轨底边距不足: {base_l}"
-    assert full_l["bottom_y"] <= HUD_FULL_HEIGHT - 2.0, f"全窗双轨底边距不足: {full_l}"
+    assert base_l["track_h"] == TWIN_TRACK_HEIGHT_BASE == 1.8, f"基准双轨高度异常: {base_l}"
+    assert base_l["bottom_y"] <= HUD_HEIGHT - 1.5, f"基准双轨底边距不足: {base_l}"
+    assert full_l["bottom_y"] <= HUD_FULL_HEIGHT - 1.5, f"全窗双轨底边距不足: {full_l}"
 
     c5 = gauge_colors(45.0, is_dark=True)
     cw = weekly_gauge_colors(85.0, is_dark=True)

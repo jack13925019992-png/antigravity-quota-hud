@@ -144,14 +144,14 @@ def should_show_hud_for_window(
     fg_is_self: bool,
     detail_active: bool,
 ) -> bool:
-    """根据三态跟随模式决定当前胶囊是否应该显示"""
+    """根据三态跟随模式决定当前胶囊是否应该显示（严格前台联动，切离立即隐藏）"""
     if follow_mode == "always" or detail_active:
         return True
     if win is None or win.is_minimized:
         return False
-    if follow_mode == "all_ai":
-        return bool(win.is_foreground or fg_is_self)
-    return bool(win.is_foreground or fg_is_self or not win.is_top_occluded)
+    if follow_mode == "antigravity_only":
+        return bool(win.is_foreground or (fg_is_self and detail_active))
+    return bool(win.is_foreground or fg_is_self)
 
 
 def is_topbar_occluded_by_rects(
@@ -230,12 +230,14 @@ def select_macos_target_window(
     screen_rect_fn: Optional[
         Callable[[int, int], tuple[Optional[tuple[int, int, int, int]], Optional[tuple[int, int, int, int]]]]
     ] = None,
+    hidden_pids: Optional[set[int]] = None,
 ) -> tuple[Optional[TargetWindowInfo], bool]:
     """macOS 端 Z-order 窗口列表统一筛选器（抽离为纯函数以支持双端全量单元测试）"""
     fg_is_self = active_pid == own_pid and active_pid > 0
     candidates: list[TargetWindowInfo] = []
     higher_rects: list[tuple[int, int, int, int]] = []
     seen_active_main = False
+    hidden_set = hidden_pids or set()
 
     def _build_info(
         w: dict[str, Any],
@@ -290,6 +292,8 @@ def select_macos_target_window(
             continue
 
         pid = int(w.get("kCGWindowOwnerPID") or 0)
+        if pid in hidden_set:
+            continue
         owner = str(w.get("kCGWindowOwnerName") or "").lower()
         title = str(w.get("kCGWindowName") or "")
         win_num = int(w.get("kCGWindowNumber") or 0)
@@ -314,8 +318,8 @@ def select_macos_target_window(
             else None
         )
 
-        # all_ai 模式下：若当前前台不是本 HUD，只跟踪最前方的活跃窗口，切到无关软件/普通标签立刻隐藏
-        if follow_mode == "all_ai" and not fg_is_self:
+        # all_ai 与 antigravity_only 模式下：若当前前台不是本 HUD，只跟踪最前方的活跃窗口，切到无关软件立刻隐藏
+        if follow_mode in ("all_ai", "antigravity_only") and not fg_is_self:
             if is_fg_window:
                 if classified is not None:
                     return _build_info(w, pid, owner, title, rect, classified, True), False
@@ -493,6 +497,9 @@ if sys.platform == "win32":
         _get_window_long.restype = wintypes.LONG
 
     def has_screen_recording_permission() -> bool:
+        return True
+
+    def has_accessibility_permission() -> bool:
         return True
 
     def _get_process_name_win(pid: int) -> str:
@@ -1010,7 +1017,11 @@ if sys.platform == "win32":
             self._cb_ref = None
             self._user_callback = None
 
-    def configure_overlay_window(win_id: int, elevated: bool = False) -> None:
+    def configure_overlay_window(
+        win_id: int,
+        elevated: bool = False,
+        non_activating: bool = False,
+    ) -> None:
         """Windows 端：基础悬浮层沿用 Qt 原生策略；二级弹窗(elevated=True)强制 HWND_TOPMOST 防止被父悬浮窗遮挡"""
         if not win_id or not elevated:
             return None
@@ -1028,9 +1039,23 @@ if sys.platform == "win32":
             pass
         return None
 
+    def order_overlay_front_no_activate(_win_id: int) -> None:
+        return None
+
 
 elif sys.platform == "darwin":
-    _MAC_SCR_PERM_TS: float = 0.0
+    def has_accessibility_permission() -> bool:
+        """只读检测 macOS 辅助功能权限状态（不触发系统弹窗）"""
+        try:
+            import ctypes
+
+            app_svc = ctypes.cdll.LoadLibrary(
+                "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices"
+            )
+            app_svc.AXIsProcessTrusted.restype = ctypes.c_bool
+            return bool(app_svc.AXIsProcessTrusted())
+        except Exception:
+            return False
     _MAC_SCR_PERM_VAL: bool = True
 
     def has_screen_recording_permission() -> bool:
@@ -1101,9 +1126,15 @@ elif sys.platform == "darwin":
         except ImportError:
             return None, False
 
-        active_app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        ws = NSWorkspace.sharedWorkspace()
+        active_app = ws.frontmostApplication()
         active_pid = int(active_app.processIdentifier()) if active_app else -1
         active_bundle = str(active_app.bundleIdentifier() or "") if active_app else ""
+        hidden_pids = {
+            int(a.processIdentifier())
+            for a in (ws.runningApplications() or [])
+            if a.isHidden()
+        }
 
         opts = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
         win_list = list(Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID) or [])
@@ -1116,6 +1147,7 @@ elif sys.platform == "darwin":
             preferred_hwnd=preferred_hwnd,
             brave_keywords=brave_keywords,
             screen_rect_fn=_get_macos_screen_rects,
+            hidden_pids=hidden_pids,
         )
 
     def inspect_target_window_fast(
@@ -1167,11 +1199,11 @@ elif sys.platform == "darwin":
         )
 
     class NativeWindowTracker:
-        """macOS 端追踪适配层（前台应用切换通知 + 配合控制器自适应高刷巡检 Brave 标签页与窗口移动）"""
+        """macOS 端追踪适配层（前后台/隐藏/Space/休眠唤醒通知 + 控制器自适应高刷巡检）"""
 
         def __init__(self) -> None:
             self._target_hwnd: int = 0
-            self._observer: Optional[object] = None
+            self._observers: list[object] = []
             self._user_callback: Optional[Callable[[str, int], None]] = None
 
         def set_target_hwnd(self, hwnd: int) -> None:
@@ -1181,39 +1213,65 @@ elif sys.platform == "darwin":
             self.stop()
             self._user_callback = callback
             try:
-                from AppKit import NSWorkspace, NSWorkspaceDidActivateApplicationNotification
+                import AppKit
 
-                nc = NSWorkspace.sharedWorkspace().notificationCenter()
+                nc = AppKit.NSWorkspace.sharedWorkspace().notificationCenter()
+                event_names = [
+                    ("NSWorkspaceDidActivateApplicationNotification", "state"),
+                    ("NSWorkspaceDidDeactivateApplicationNotification", "state"),
+                    ("NSWorkspaceDidHideApplicationNotification", "state"),
+                    ("NSWorkspaceDidUnhideApplicationNotification", "state"),
+                    ("NSWorkspaceDidLaunchApplicationNotification", "state"),
+                    ("NSWorkspaceDidTerminateApplicationNotification", "state"),
+                    ("NSWorkspaceActiveSpaceDidChangeNotification", "space"),
+                    ("NSWorkspaceDidWakeNotification", "wake"),
+                    ("NSWorkspaceScreensDidWakeNotification", "wake"),
+                ]
+                for attr_name, ev_kind in event_names:
+                    notif = getattr(AppKit, attr_name, None)
+                    if notif is None:
+                        continue
 
-                def _on_activate(_note: object) -> None:
-                    cb = self._user_callback
-                    if cb is not None:
-                        cb("state", 0)
+                    def _handler(_note: object, kind_val: str = ev_kind) -> None:
+                        cb = self._user_callback
+                        if cb is not None:
+                            cb(kind_val, 0)
 
-                self._observer = nc.addObserverForName_object_queue_usingBlock_(
-                    NSWorkspaceDidActivateApplicationNotification,
-                    None,
-                    None,
-                    _on_activate,
-                )
+                    obs = nc.addObserverForName_object_queue_usingBlock_(
+                        notif,
+                        None,
+                        None,
+                        _handler,
+                    )
+                    if obs is not None:
+                        self._observers.append(obs)
             except Exception:
-                self._observer = None
-            # 返回 False 以保留控制器 75ms/160ms 自适应巡检，确保同步捕捉 Brave 内部标签切换与拖拽
+                self._observers.clear()
+            # 返回 False 以保留控制器 75ms/160ms 自适应巡检，同步捕捉拖拽与分屏尺寸变化
             return False
 
         def stop(self) -> None:
-            if self._observer is not None:
+            if self._observers:
                 try:
                     from AppKit import NSWorkspace
 
-                    NSWorkspace.sharedWorkspace().notificationCenter().removeObserver_(self._observer)
+                    nc = NSWorkspace.sharedWorkspace().notificationCenter()
+                    for obs in self._observers:
+                        try:
+                            nc.removeObserver_(obs)
+                        except Exception:
+                            pass
                 except Exception:
                     pass
-                self._observer = None
+                self._observers.clear()
             self._user_callback = None
 
-    def configure_overlay_window(win_id: int, elevated: bool = False) -> None:
-        """macOS 下允许 HUD 悬浮窗及二级弹窗跟随进入全屏 Space 并保持正确层级与键盘焦点"""
+    def configure_overlay_window(
+        win_id: int,
+        elevated: bool = False,
+        non_activating: bool = False,
+    ) -> None:
+        """macOS 下允许 HUD 悬浮窗及二级弹窗跨 Space/全屏跟随，且小胶囊永不失活隐身、永不抢焦点"""
         if not win_id:
             return
         try:
@@ -1222,29 +1280,72 @@ elif sys.platform == "darwin":
 
             ns_view = objc.objc_object(c_void_p=int(win_id))
             ns_win = ns_view.window() if ns_view is not None else None
-            if ns_win is not None:
-                behavior = (
-                    AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
-                    | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
+            if ns_win is None:
+                return
+
+            if hasattr(ns_win, "setHidesOnDeactivate_"):
+                ns_win.setHidesOnDeactivate_(False)
+            if hasattr(ns_win, "setCanHide_"):
+                ns_win.setCanHide_(False)
+            if hasattr(ns_win, "setExcludedFromWindowsMenu_"):
+                ns_win.setExcludedFromWindowsMenu_(True)
+
+            behavior = (
+                AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+                | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary
+            )
+            stationary = getattr(AppKit, "NSWindowCollectionBehaviorStationary", 0)
+            if stationary:
+                behavior |= stationary
+            ns_win.setCollectionBehavior_(behavior)
+
+            if elevated:
+                level = getattr(
+                    AppKit,
+                    "NSPopUpMenuWindowLevel",
+                    AppKit.NSFloatingWindowLevel + 1,
                 )
-                ns_win.setCollectionBehavior_(behavior)
-                if elevated:
-                    level = getattr(
-                        AppKit,
-                        "NSPopUpMenuWindowLevel",
-                        AppKit.NSFloatingWindowLevel + 1,
-                    )
-                    ns_win.setLevel_(level)
-                    AppKit.NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
-                    ns_win.makeKeyAndOrderFront_(None)
-                else:
-                    ns_win.setLevel_(AppKit.NSFloatingWindowLevel)
+                ns_win.setLevel_(level)
+                AppKit.NSApplication.sharedApplication().activateIgnoringOtherApps_(True)
+                ns_win.makeKeyAndOrderFront_(None)
+            else:
+                if non_activating:
+                    mask_non_act = getattr(AppKit, "NSWindowStyleMaskNonactivatingPanel", 1 << 7)
+                    try:
+                        ns_win.setStyleMask_(int(ns_win.styleMask()) | int(mask_non_act))
+                    except Exception:
+                        pass
+                    if hasattr(ns_win, "setFloatingPanel_"):
+                        ns_win.setFloatingPanel_(True)
+                    if hasattr(ns_win, "setBecomesKeyOnlyIfNeeded_"):
+                        ns_win.setBecomesKeyOnlyIfNeeded_(True)
+                ns_win.setLevel_(AppKit.NSFloatingWindowLevel)
+        except Exception:
+            pass
+
+    def order_overlay_front_no_activate(win_id: int) -> None:
+        """macOS 下在不抢占前台应用焦点的前提下，将纯小胶囊置于最前"""
+        if not win_id:
+            return
+        try:
+            import objc
+
+            ns_view = objc.objc_object(c_void_p=int(win_id))
+            ns_win = ns_view.window() if ns_view is not None else None
+            if ns_win is not None:
+                if hasattr(ns_win, "setHidesOnDeactivate_"):
+                    ns_win.setHidesOnDeactivate_(False)
+                if hasattr(ns_win, "orderFrontRegardless"):
+                    ns_win.orderFrontRegardless()
         except Exception:
             pass
 
 
 else:
     def has_screen_recording_permission() -> bool:
+        return True
+
+    def has_accessibility_permission() -> bool:
         return True
 
     def find_target_window(
@@ -1295,5 +1396,12 @@ else:
         def stop(self) -> None:
             return None
 
-    def configure_overlay_window(_win_id: int, elevated: bool = False) -> None:
+    def configure_overlay_window(
+        _win_id: int,
+        elevated: bool = False,
+        non_activating: bool = False,
+    ) -> None:
+        return None
+
+    def order_overlay_front_no_activate(_win_id: int) -> None:
         return None

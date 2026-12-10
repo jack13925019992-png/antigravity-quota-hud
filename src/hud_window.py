@@ -77,6 +77,7 @@ from .window_dock import (
     find_target_window,
     has_screen_recording_permission,
     inspect_target_window_fast,
+    order_overlay_front_no_activate,
     should_show_hud_for_window,
 )
 
@@ -94,20 +95,21 @@ FOLLOW_MODE_LABELS: dict[str, str] = {
 
 logger = logging.getLogger(__name__)
 
-# 常规/半屏基准微雕胶囊尺寸
-HUD_WIDTH = 236
-HUD_HEIGHT = 28
-# 全窗（最大化/全屏）时自动微放大尺寸与上限
-HUD_FULL_WIDTH = 276
-HUD_FULL_HEIGHT = 32
-HUD_MAX_WIDTH = 284
-HUD_MAX_HEIGHT = 32
+# 常规/分屏纯小胶囊精简尺寸（自然嵌入 38px 标题栏）
+HUD_MIN_WIDTH = 186
+HUD_WIDTH = 208
+HUD_HEIGHT = 22
+# 全窗（最大化/全屏）时温和微放大尺寸与上限
+HUD_FULL_WIDTH = 224
+HUD_FULL_HEIGHT = 24
+HUD_MAX_WIDTH = 232
+HUD_MAX_HEIGHT = 24
 
 # 基准尺寸下的双轨血条参考值（供不变量校验与测试使用）
-GAUGE_LEFT = 12
-GAUGE_WIDTH = 212  # x = 12..224
-TWIN_TRACK_HEIGHT_BASE = 2.5
-TWIN_TRACK_GAP_BASE = 2.2
+GAUGE_LEFT = 10
+GAUGE_WIDTH = 188  # x = 10..198
+TWIN_TRACK_HEIGHT_BASE = 1.8
+TWIN_TRACK_GAP_BASE = 1.4
 
 # 磁吸捕获力场半径（逻辑像素）
 MAGNET_SNAP_X_RADIUS = 104
@@ -132,11 +134,11 @@ def compute_twin_track_layout(hud_w: float, hud_h: float) -> dict[str, float]:
     """计算等宽双生光纤轨几何布局（5H 上轨与 Weekly 下轨严格等高对称）"""
     scale_w = float(hud_w) / float(HUD_WIDTH)
     scale_h = float(hud_h) / float(HUD_HEIGHT)
-    pad_x = round(12.0 * scale_w, 1)
+    pad_x = round(9.5 * scale_w, 1)
     gauge_w = max(80.0, float(hud_w) - pad_x * 2.0)
     track_h = round(TWIN_TRACK_HEIGHT_BASE * scale_h, 2)
     track_gap = round(TWIN_TRACK_GAP_BASE * scale_h, 2)
-    main_y = round(18.0 * scale_h, 2)
+    main_y = round(float(hud_h) - track_h * 2.0 - track_gap - 2.4 * scale_h, 2)
     wk_y = round(main_y + track_h + track_gap, 2)
     bottom_y = round(wk_y + track_h, 2)
     return {
@@ -157,8 +159,12 @@ def compute_hud_size(
     screen_height: int = 1040,
     is_maximized: bool = False,
     is_fullscreen: bool = False,
+    platform_name: Optional[str] = None,
+    left_safe_px: Optional[int] = None,
+    right_safe_px: Optional[int] = None,
 ) -> tuple[int, int, float]:
-    """根据宿主窗口尺寸与全窗状态计算胶囊动态逻辑尺寸 (width, height, scale)"""
+    """根据宿主窗口尺寸、标题栏安全空白区与全窗状态计算胶囊动态逻辑尺寸 (width, height, scale)"""
+    plat = platform_name or sys.platform
     sw = max(640, int(screen_width or 1920))
     sh = max(480, int(screen_height or 1040))
     ww = max(0, int(win_width))
@@ -173,19 +179,28 @@ def compute_hud_size(
     )
 
     if is_full_window:
-        target_scale = 1.20 if sw >= 2400 else 1.17
-        w = max(HUD_FULL_WIDTH, min(HUD_MAX_WIDTH, _even_round(HUD_WIDTH * target_scale)))
-        h = max(HUD_FULL_HEIGHT, min(HUD_MAX_HEIGHT, _even_round(HUD_HEIGHT * (1.0 + (target_scale - 1.0) * 0.85))))
+        w = HUD_MAX_WIDTH if sw >= 2400 else HUD_FULL_WIDTH
+        h = HUD_FULL_HEIGHT
         return w, h, round(w / float(HUD_WIDTH), 3)
 
     wide_start = 1120
     full_threshold = max(wide_start + 200, int(round(sw * 0.88)))
     if ww > wide_start:
         t = max(0.0, min(1.0, (ww - wide_start) / float(full_threshold - wide_start)))
-        scale = 1.0 + 0.09 * t
-        w = max(HUD_WIDTH, min(HUD_FULL_WIDTH - 12, _even_round(HUD_WIDTH * scale)))
-        h = max(HUD_HEIGHT, min(30, _even_round(HUD_HEIGHT * (1.0 + (scale - 1.0) * 0.82))))
+        scale = 1.0 + 0.06 * t
+        w = max(HUD_WIDTH, min(HUD_FULL_WIDTH - 4, _even_round(HUD_WIDTH * scale)))
+        h = max(HUD_HEIGHT, min(HUD_FULL_HEIGHT, _even_round(HUD_HEIGHT * (1.0 + (scale - 1.0) * 0.85))))
         return w, h, round(w / float(HUD_WIDTH), 3)
+
+    # 分屏/窄窗下若可用标题栏空白区略小于标准宽度，自动轻微收紧内边距（最低 HUD_MIN_WIDTH）
+    if plat == "darwin" and ww > 0:
+        base_left = 390 if left_safe_px is None else int(left_safe_px)
+        base_right = 155 if right_safe_px is None else int(right_safe_px)
+        eff_left = min(base_left, max(240, int(ww * 0.44))) if ww < 760 else base_left
+        avail_w = ww - eff_left - base_right
+        if avail_w < HUD_WIDTH:
+            compact_w = max(HUD_MIN_WIDTH, min(HUD_WIDTH, _even_round(max(HUD_MIN_WIDTH, avail_w))))
+            return compact_w, HUD_HEIGHT, round(compact_w / float(HUD_WIDTH), 3)
 
     return HUD_WIDTH, HUD_HEIGHT, 1.0
 
@@ -200,27 +215,45 @@ def compute_dock_geometry(
     hud_h: int = HUD_HEIGHT,
     is_fullscreen: bool = False,
     is_maximized: bool = False,
+    dock_offset_y: int = 0,
+    left_safe_px: Optional[int] = None,
+    right_safe_px: Optional[int] = None,
 ) -> tuple[int, int]:
-    """以整个宿主窗口的几何正中心为基准，计算零遮挡顶栏居中磁吸位置 (x, y)"""
+    """以宿主窗口几何中心为基准，结合左右标题栏安全避让区计算零遮挡居中吸附位置 (x, y)"""
     plat = platform_name or sys.platform
     if plat == "darwin":
-        left_pad, right_pad = (110, 260)
-        titlebar_h = 38
-    else:
-        left_pad, right_pad = (220, 360)
-        titlebar_h = 38
+        titlebar_h = 34 if is_fullscreen else 38
+        base_left = 390 if left_safe_px is None else int(left_safe_px)
+        base_right = 155 if right_safe_px is None else int(right_safe_px)
+        eff_left = min(base_left, max(240, int(win_width * 0.44))) if win_width < 760 else base_left
+        safe_left = win_left + eff_left
+        safe_right = win_left + win_width - base_right
 
+        window_center_x = int(round(win_left + (win_width - hud_w) / 2.0)) + dock_offset_x
+        target_y = win_top + max(2, (titlebar_h - hud_h) // 2) + int(dock_offset_y)
+
+        if safe_right - safe_left >= hud_w:
+            if safe_left <= window_center_x <= safe_right - hud_w:
+                target_x = window_center_x
+            else:
+                blank_center_x = int(round((safe_left + safe_right - hud_w) / 2.0)) + dock_offset_x
+                target_x = max(safe_left, min(blank_center_x, safe_right - hud_w))
+        else:
+            target_x = max(win_left + 84, safe_right - hud_w)
+        return target_x, target_y
+
+    left_pad, right_pad = (220, 360)
+    titlebar_h = 38
     safe_left = win_left + left_pad
     safe_right = win_left + win_width - right_pad
-
     window_center_x = int(round(win_left + (win_width - hud_w) / 2.0)) + dock_offset_x
 
     if safe_right - safe_left >= hud_w:
         target_x = max(safe_left, min(window_center_x, safe_right - hud_w))
-        target_y = win_top + max(3, (titlebar_h - hud_h) // 2)
+        target_y = win_top + max(3, (titlebar_h - hud_h) // 2) + int(dock_offset_y)
     else:
         target_x = win_left + max(8, (win_width - hud_w) // 2)
-        target_y = win_top + titlebar_h
+        target_y = win_top + titlebar_h + int(dock_offset_y)
     return target_x, target_y
 
 
@@ -1176,7 +1209,7 @@ class DetailPopup(QWidget):
         super().showEvent(event)
         if not self._overlay_configured:
             self._overlay_configured = True
-            configure_overlay_window(int(self.winId()))
+        configure_overlay_window(int(self.winId()), elevated=False, non_activating=True)
 
     def hideEvent(self, event: object) -> None:
         self._fade_anim.stop()
@@ -1553,8 +1586,8 @@ class TopBarHud(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
         self.setMouseTracking(True)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setMinimumSize(HUD_WIDTH, HUD_HEIGHT)
-        self.setMaximumSize(HUD_MAX_WIDTH + 16, HUD_MAX_HEIGHT + 8)
+        self.setMinimumSize(HUD_MIN_WIDTH, HUD_HEIGHT)
+        self.setMaximumSize(HUD_MAX_WIDTH + 8, HUD_MAX_HEIGHT + 4)
         self.resize(HUD_WIDTH, HUD_HEIGHT)
         self.setWindowOpacity(max(0.65, min(1.0, config.opacity)))
 
@@ -1581,7 +1614,7 @@ class TopBarHud(QWidget):
         super().showEvent(event)
         if not self._overlay_configured:
             self._overlay_configured = True
-            configure_overlay_window(int(self.winId()))
+        configure_overlay_window(int(self.winId()), elevated=False, non_activating=True)
 
     def set_host_movesize_active(self, active: bool) -> None:
         self._host_movesize_active = bool(active)
@@ -1603,7 +1636,7 @@ class TopBarHud(QWidget):
             r = QRect(
                 int(round(val.x())),
                 int(round(val.y())),
-                max(HUD_WIDTH, int(round(val.width()))),
+                max(HUD_MIN_WIDTH, int(round(val.width()))),
                 max(HUD_HEIGHT, int(round(val.height()))),
             )
             self.setGeometry(r)
@@ -1792,7 +1825,7 @@ class TopBarHud(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-        w = float(max(HUD_WIDTH, self.width()))
+        w = float(max(HUD_MIN_WIDTH, self.width()))
         h = float(max(HUD_HEIGHT, self.height()))
         scale_w = w / float(HUD_WIDTH)
         scale_h = h / float(HUD_HEIGHT)
@@ -1866,11 +1899,11 @@ class TopBarHud(QWidget):
         if snap and not snap.ok:
             if snap.needs_config:
                 dot_color = QColor("#8A93A2")
-                value_text = f"{PLATFORM_DISPLAY_NAMES.get(view_pid, 'AI')} · 点此配置"
+                value_text = f"{PLATFORM_DISPLAY_NAMES.get(view_pid, 'AI')} · 待配置"
                 right_text = "⚙"
             else:
                 dot_color = QColor("#EF4444")
-                value_text = "读取失败 · 点此查看"
+                value_text = "波动 · 点此"
                 right_text = "↻"
             pct_5h = 0.0
             pct_wk = 0.0
@@ -1925,10 +1958,10 @@ class TopBarHud(QWidget):
             else:
                 value_text = f"{grp_tag}暂无数据"
 
-        # 排版几何参数
-        top_row_y = round(1.2 * scale_h, 2)
-        top_row_h = round(15.0 * scale_h, 2)
-        dot_d = round(5.5 * (0.65 + 0.35 * scale_h), 2)
+        # 排版几何参数（22px 轻薄标题栏精简比例）
+        top_row_y = round(0.8 * scale_h, 2)
+        top_row_h = round(13.5 * scale_h, 2)
+        dot_d = round(4.6 * (0.65 + 0.35 * scale_h), 2)
         dot_y = top_row_y + (top_row_h - dot_d) / 2.0
 
         # 状态圆点 + 手动刷新时的轻柔呼吸光环
@@ -1949,7 +1982,7 @@ class TopBarHud(QWidget):
         painter.setBrush(dot_color)
         painter.drawEllipse(QRectF(pad_x, dot_y, dot_d, dot_d))
 
-        base_pt = round(8.2 * (0.45 + 0.55 * scale_h), 2)
+        base_pt = round(8.0 * (0.45 + 0.55 * scale_h), 2)
         font_body = QFont(_ui_font_family())
         font_body.setPointSizeF(base_pt)
         font_body.setStyleHint(QFont.StyleHint.SansSerif)
@@ -2191,13 +2224,17 @@ class TopBarHud(QWidget):
         if not should_show_hud_for_window(win, self.config.follow_mode, fg_is_self, detail_active):
             if self.isVisible():
                 self.hide()
-            if self.detail.isVisible() and not self.config.detail_pinned and not self.detail.is_modal_open():
+            if self.detail.isVisible() and not self.detail.is_modal_open():
                 self.detail.hide()
             return
 
         was_hidden = not self.isVisible()
         if was_hidden:
             self.show()
+            configure_overlay_window(int(self.winId()), elevated=False, non_activating=True)
+            order_overlay_front_no_activate(int(self.winId()))
+        elif hwnd_changed or (win is not None and win.is_foreground and not self.detail.isVisible()):
+            order_overlay_front_no_activate(int(self.winId()))
 
         animate_change = force_animate
         pulse_change = force_pulse
@@ -2211,6 +2248,8 @@ class TopBarHud(QWidget):
                 screen_height=work_area.height(),
                 is_maximized=win.is_maximized,
                 is_fullscreen=win.is_fullscreen,
+                left_safe_px=self.config.mac_left_safe_px,
+                right_safe_px=self.config.mac_right_safe_px,
             )
             anchor_x, anchor_y = compute_dock_geometry(
                 rect.left(),
@@ -2221,6 +2260,9 @@ class TopBarHud(QWidget):
                 dock_offset_x=self.config.dock_offset_x,
                 is_fullscreen=win.is_fullscreen,
                 is_maximized=win.is_maximized,
+                dock_offset_y=self.config.dock_offset_y,
+                left_safe_px=self.config.mac_left_safe_px,
+                right_safe_px=self.config.mac_right_safe_px,
             )
             anchor_x, anchor_y = self._clamp_to_available_screen(
                 anchor_x, anchor_y, hud_w, hud_h, allow_fullscreen_top=win.is_fullscreen

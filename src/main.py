@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -10,11 +11,11 @@ from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QAction, QColor, QCursor, QIcon, QPainter, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from .config import FOLLOW_ALL_AI, HudConfig, get_log_path
+from .config import FOLLOW_ALL_AI, HudConfig, get_app_data_dir, get_log_path
 from .hud_window import FOLLOW_MODE_LABELS, PLATFORM_DISPLAY_NAMES, TopBarHud
 from .providers import (
     BaseQuotaProvider,
@@ -26,7 +27,7 @@ from .providers import (
 )
 from .quota_service import QuotaSnapshot
 from .theme import build_menu_stylesheet, gauge_colors, status_dot_color, weekly_gauge_colors
-from .window_dock import NativeWindowTracker
+from .window_dock import NativeWindowTracker, has_accessibility_permission
 
 
 SINGLE_INSTANCE_KEY = "antigravity_quota_hud_single_instance_v1"
@@ -210,7 +211,8 @@ class HudController(QObject):
         self._tray_menu.addAction(self._act_quit)
         self.tray.setContextMenu(self._tray_menu)
         self.tray.activated.connect(self._on_tray_activated)
-        self.tray.show()
+        if sys.platform != "darwin" or self.config.show_menu_bar_icon:
+            self.tray.show()
 
         # 原生窗口事件 Hook（Windows 零延迟 WinEvent；macOS 前台切换通知 + 自适应高频巡检）
         self._has_native_hook = self._win_tracker.start(self._on_native_window_event)
@@ -304,6 +306,17 @@ class HudController(QObject):
         elif kind == "title":
             self._boost_tracking_rate(0.8)
             self._schedule_full_sync()
+        elif kind == "wake":
+            logging.info("System wake detected, realigning HUD and refreshing quota")
+            self._boost_tracking_rate(2.0)
+            self._schedule_full_sync()
+            QTimer.singleShot(
+                1500,
+                lambda: self.trigger_fetch(manual=False, platform_id="antigravity"),
+            )
+        elif kind == "space":
+            self._boost_tracking_rate(1.5)
+            self._schedule_full_sync()
         else:
             self._boost_tracking_rate(0.8)
             self._schedule_full_sync()
@@ -330,9 +343,10 @@ class HudController(QObject):
         self.hud.update_dock_position(fast=False)
 
     def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        # 严禁点击菜单栏图标自动弹大面板，仅弹出极简兜底菜单
         if reason in (QSystemTrayIcon.ActivationReason.Trigger, QSystemTrayIcon.ActivationReason.DoubleClick):
-            self.hud.show()
-            self.hud.toggle_detail()
+            if self.tray.isVisible():
+                self._tray_menu.popup(QCursor.pos())
 
     def _on_platform_changed(self, platform_id: str) -> None:
         pid = (platform_id or "antigravity").strip().lower()
@@ -503,7 +517,7 @@ class HudController(QObject):
             self._update_tray_from_snapshot(pid, snap)
 
     def _check_low_alert(self, platform_id: str, remaining_pct: float) -> None:
-        if not self.config.alert_enabled:
+        if not self.config.alert_enabled or not self.tray.isVisible():
             return
         pname = PLATFORM_DISPLAY_NAMES.get(platform_id, "AI")
         cur_level = self._alerted_levels.get(platform_id, 100)
@@ -558,6 +572,25 @@ def _is_already_running() -> bool:
     return False
 
 
+def _acquire_single_instance_lock() -> Optional[object]:
+    """跨平台非阻塞单实例文件锁（POSIX flock），防止并发竞态双开"""
+    if sys.platform == "win32":
+        return object()
+    try:
+        import fcntl
+
+        lock_path = get_app_data_dir() / "hud.lock"
+        fp = lock_path.open("a+", encoding="utf-8")
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fp.seek(0)
+        fp.truncate()
+        fp.write(str(os.getpid()))
+        fp.flush()
+        return fp
+    except OSError:
+        return None
+
+
 def main() -> int:
     _setup_logging()
     app = QApplication(sys.argv)
@@ -565,7 +598,8 @@ def main() -> int:
     app.setApplicationName("Antigravity Quota HUD")
     app.setWindowIcon(_load_app_icon())
 
-    if _is_already_running():
+    lock_handle = _acquire_single_instance_lock()
+    if lock_handle is None or _is_already_running():
         logging.info("Another instance is already running, exiting.")
         return 0
 
@@ -573,15 +607,19 @@ def main() -> int:
     server = QLocalServer(app)
     server.listen(SINGLE_INSTANCE_KEY)
 
-    logging.info("Starting Antigravity Quota HUD (platform=%s)", sys.platform)
+    logging.info(
+        "Starting Antigravity Quota HUD (platform=%s, ax_trusted=%s)",
+        sys.platform,
+        has_accessibility_permission(),
+    )
     controller = HudController(app)
 
     def _on_new_conn() -> None:
         conn = server.nextPendingConnection()
         if conn:
             conn.close()
-        controller.hud.show()
-        controller.hud.raise_()
+        # 二次唤醒仅静默重新贴合，严禁强制显形或弹出详情面板
+        controller.hud.update_dock_position(fast=False)
 
     server.newConnection.connect(_on_new_conn)
     return app.exec()
