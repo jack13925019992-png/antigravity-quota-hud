@@ -8,6 +8,7 @@
 
 - **💻 Windows**：下载 `AntigravityQuotaHUD_*_Windows_x64_Portable.exe`，双击直接运行。
 - **🍎 macOS**：下载 `AntigravityQuotaHUD_*_macOS.dmg`（或 `.zip`），拖入 **Applications（应用程序）** 后打开。
+- **📄 项目交接文档（v1.2.0）**：[Markdown 在线阅读 (`docs/HANDOVER.md`)](docs/HANDOVER.md) ｜ [Word 版直接下载 (`docs/Antigravity_Quota_HUD_项目交接文档.docx`)](docs/Antigravity_Quota_HUD_项目交接文档.docx)
 
 > **前置要求**：
 > - **Antigravity**：本机需已安装并登录官方 **Antigravity CLI（`agy`）**（`agy -p "/usage" --output-format json` 可正常返回算力数据）。
