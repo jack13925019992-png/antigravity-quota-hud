@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -10,6 +11,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+
+from .config import get_app_data_dir
 
 
 @dataclass
@@ -116,6 +119,43 @@ class QuotaSnapshot:
         return self.groups[0] if self.groups else None
 
 
+def _ensure_no_browser_shim_dir() -> Optional[str]:
+    """在 POSIX 环境创建拦截 open / xdg-open 的本地桩目录，防止子进程静默拉起浏览器"""
+    if sys.platform == "win32":
+        return None
+    try:
+        shim_dir = get_app_data_dir() / "no_browser_bin"
+        shim_dir.mkdir(parents=True, exist_ok=True)
+        script_body = "#!/bin/sh\nexit 1\n"
+        for tool_name in ("open", "xdg-open"):
+            shim_path = shim_dir / tool_name
+            if not shim_path.exists() or shim_path.read_text(encoding="utf-8") != script_body:
+                shim_path.write_text(script_body, encoding="utf-8")
+            os.chmod(shim_path, 0o755)
+        return str(shim_dir)
+    except OSError as exc:
+        logging.warning("Failed to prepare no_browser_bin shim dir: %s", exc)
+        return None
+
+
+def _build_non_interactive_env() -> dict[str, str]:
+    """构造非交互、禁自动更新、禁拉起浏览器的子进程环境变量"""
+    env = os.environ.copy()
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    env["NO_BROWSER"] = "1"
+    env["BROWSER"] = "disabled" if sys.platform == "win32" else "/usr/bin/false"
+    env["CI"] = "1"
+    env.setdefault("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
+
+    shim_dir = _ensure_no_browser_shim_dir()
+    if shim_dir:
+        old_path = env.get("PATH", "")
+        parts = [p for p in old_path.split(os.pathsep) if p]
+        if not parts or parts[0] != shim_dir:
+            env["PATH"] = os.pathsep.join([shim_dir, *parts]) if parts else shim_dir
+    return env
+
+
 def find_agy_binary() -> Optional[str]:
     """跨平台定位官方 Antigravity CLI (agy)"""
     candidates: list[Path] = []
@@ -204,23 +244,21 @@ class QuotaTracker:
         if not agy:
             return self._fail(now, "未找到官方 agy CLI，请先安装 Antigravity CLI")
 
-        env = os.environ.copy()
-        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-
         kwargs: dict = {
+            "stdin": subprocess.DEVNULL,
             "capture_output": True,
             "text": True,
             "encoding": "utf-8",
             "errors": "replace",
             "timeout": 25,
-            "env": env,
+            "env": _build_non_interactive_env(),
         }
         if sys.platform == "win32":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
         try:
             proc = subprocess.run(
-                [agy, "-p", "/usage", "--output-format", "json"],
+                [agy, "-p", "/usage", "--output-format", "json", "--print-timeout", "18s"],
                 **kwargs,
             )
         except subprocess.TimeoutExpired:
@@ -229,8 +267,24 @@ class QuotaTracker:
             return self._fail(now, f"启动 agy 失败: {exc}", agy_path=agy)
 
         raw_out = (proc.stdout or "").strip()
+        raw_err = (proc.stderr or "").strip()
         if proc.returncode != 0 or not raw_out:
-            err_msg = (proc.stderr or "").strip()[:120] or f"退出码 {proc.returncode}"
+            combined_low = f"{raw_err}\n{raw_out}".lower()
+            if any(
+                kw in combined_low
+                for kw in (
+                    "oauth-callback",
+                    "accounts.google.com",
+                    "failed to open browser",
+                    "authorization code",
+                )
+            ):
+                return self._fail(
+                    now,
+                    "读取失败: 登录态校验异常（已阻止弹出浏览器）",
+                    agy_path=agy,
+                )
+            err_msg = raw_err[:120] or f"退出码 {proc.returncode}"
             return self._fail(now, f"读取失败: {err_msg}", agy_path=agy)
 
         start = raw_out.find("{")

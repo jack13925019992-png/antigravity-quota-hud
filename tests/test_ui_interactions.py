@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -16,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QDialog, QLineEdit, QPushButton
 
 from src.config import FOLLOW_ALL_AI, FOLLOW_ALWAYS, FOLLOW_ANTIGRAVITY_ONLY, HudConfig
 from src.hud_window import ChatGPTCalibrateDialog, ClaudeConfigDialog, TopBarHud
-from src.main import FetchWorker
+from src.main import FetchWorker, HudController
 from src.providers.base import BaseQuotaProvider
 from src.providers.claude import ClaudeProvider
 from src.quota_service import QuotaBucket, QuotaGroup, QuotaSnapshot
@@ -410,6 +411,67 @@ class UiInteractionsTest(unittest.TestCase):
         configure_overlay_window(0, elevated=False)
         configure_overlay_window(0, elevated=True)
         configure_overlay_window(0, elevated=False, non_activating=True)
+
+    def test_hud_controller_threaded_fetch_and_exception_recovery(self) -> None:
+        class SequenceProvider(BaseQuotaProvider):
+            provider_id = "antigravity"
+            display_name = "Antigravity"
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.calls = 0
+
+            def fetch(self, force: bool = False) -> QuotaSnapshot:
+                self.calls += 1
+                if self.calls == 2:
+                    raise RuntimeError("simulated worker boom")
+                snap = _make_sample_snapshot("antigravity")
+                self._commit_success_values({"g-5h": 80.0, "g-wk": 60.0}, snap)
+                return snap
+
+        seq_provider = SequenceProvider()
+        with (
+            patch("src.main.NativeWindowTracker.start", return_value=False),
+            patch("src.main.TopBarHud.update_dock_position"),
+            patch("src.providers.antigravity.AntigravityProvider.fetch", side_effect=seq_provider.fetch),
+            patch("src.main.QSystemTrayIcon.show"),
+        ):
+            ctrl = HudController(self.app)
+            ctrl.registry._providers["antigravity"] = seq_provider
+            ctrl.fetch_timer.stop()
+            ctrl.dock_timer.stop()
+            ctrl.tick_timer.stop()
+            ctrl._retry_timer.stop()
+
+            def _wait_idle() -> None:
+                deadline = time.monotonic() + 3.0
+                while (ctrl._fetching_platforms or ctrl._active_threads) and time.monotonic() < deadline:
+                    self.app.processEvents()
+                    time.sleep(0.01)
+                self.app.processEvents()
+
+            # 首次正常拉取 + 一次异常拉取 + 再次正常拉取，均需安全回到主线程并清理状态
+            for _ in range(3):
+                ctrl.trigger_fetch(manual=True, platform_id="antigravity")
+                _wait_idle()
+
+            self.assertEqual(seq_provider.calls, 3)
+            self.assertEqual(ctrl._fetching_platforms, set())
+            self.assertEqual(ctrl._active_threads, {})
+            snap = ctrl.registry.get_snapshot("antigravity")
+            self.assertIsNotNone(snap)
+            self.assertTrue(snap.ok)
+
+            # 清理控制器资源（避免调用 app.quit 影响后续事件循环）
+            ctrl._shutting_down = True
+            ctrl._win_tracker.stop()
+            ctrl._retry_timer.stop()
+            ctrl.dock_timer.stop()
+            ctrl.tick_timer.stop()
+            ctrl.fetch_timer.stop()
+            ctrl.tray.hide()
+            ctrl.hud.detail.close()
+            ctrl.hud.close()
 
     def test_zero_auto_expand_on_attach_and_refresh(self) -> None:
         cfg = HudConfig()

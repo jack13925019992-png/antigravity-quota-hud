@@ -1,7 +1,12 @@
 """quota_service 单元测试"""
 import json
+import os
+import subprocess
+import sys
+import tempfile
 import unittest
 from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import patch
 
 from src.quota_service import QuotaTracker
@@ -156,6 +161,73 @@ class QuotaServiceTest(unittest.TestCase):
         self.assertTrue(snap_rec.ok)
         self.assertFalse(snap_rec.stale)
         self.assertEqual(tracker.consecutive_failures, 0)
+
+    def test_non_interactive_env_and_browser_error_handling(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            app_dir = Path(td)
+            captured: dict = {}
+
+            def fake_run(cmd, **kwargs):
+                captured["cmd"] = cmd
+                captured["kwargs"] = kwargs
+                return FakeProc(SAMPLE_JSON_1)
+
+            with (
+                patch("src.quota_service.get_app_data_dir", return_value=app_dir),
+                patch("src.quota_service.find_agy_binary", return_value="agy"),
+                patch("src.quota_service.subprocess.run", side_effect=fake_run),
+            ):
+                tracker = QuotaTracker()
+                snap = tracker.fetch()
+                self.assertTrue(snap.ok)
+
+            kwargs = captured["kwargs"]
+            cmd = captured["cmd"]
+            self.assertIn("--print-timeout", cmd)
+            self.assertIn("18s", cmd)
+            self.assertEqual(kwargs.get("stdin"), subprocess.DEVNULL)
+            env = kwargs.get("env") or {}
+            self.assertEqual(env.get("AGY_CLI_DISABLE_AUTO_UPDATE"), "true")
+            self.assertEqual(env.get("NO_BROWSER"), "1")
+            self.assertTrue(bool(env.get("BROWSER")))
+            self.assertEqual(env.get("CI"), "1")
+            if sys.platform != "win32":
+                shim_dir = app_dir / "no_browser_bin"
+                first_path = (env.get("PATH") or "").split(os.pathsep)[0]
+                self.assertEqual(first_path, str(shim_dir))
+                open_shim = shim_dir / "open"
+                self.assertTrue(open_shim.is_file())
+                self.assertTrue(os.access(open_shim, os.X_OK))
+
+            class BrowserErrProc:
+                returncode = 1
+                stdout = ""
+                stderr = "Failed to open browser: https://accounts.google.com/o/oauth2/auth?redirect_uri=https://antigravity.google/oauth-callback"
+
+            with (
+                patch("src.quota_service.get_app_data_dir", return_value=app_dir),
+                patch("src.quota_service.find_agy_binary", return_value="agy"),
+                patch(
+                    "src.quota_service.subprocess.run",
+                    side_effect=[
+                        BrowserErrProc(),
+                        subprocess.TimeoutExpired(cmd="agy", timeout=25),
+                    ],
+                ),
+            ):
+                err1 = tracker.fetch()
+                self.assertFalse(err1.ok)
+                self.assertIn("已阻止弹出浏览器", err1.error)
+                stale1 = tracker.build_stale_fallback(err1.error)
+                self.assertIsNotNone(stale1)
+                self.assertTrue(stale1.ok and stale1.stale)
+
+                err2 = tracker.fetch()
+                self.assertFalse(err2.ok)
+                self.assertIn("查询超时", err2.error)
+                stale2 = tracker.build_stale_fallback(err2.error)
+                self.assertIsNotNone(stale2)
+                self.assertTrue(stale2.ok and stale2.stale)
 
 
 if __name__ == "__main__":

@@ -4,13 +4,14 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QObject, QTimer, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QCursor, QIcon, QPainter, QPixmap
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
@@ -150,6 +151,8 @@ def _load_app_icon() -> QIcon:
 
 
 class HudController(QObject):
+    _fetch_result_ready = Signal(str, object, bool)
+
     def __init__(self, app: QApplication) -> None:
         super().__init__()
         self.app = app
@@ -158,12 +161,16 @@ class HudController(QObject):
         self.hud = TopBarHud(self.config)
         self._win_tracker = NativeWindowTracker()
         self._fetching_platforms: set[str] = set()
-        self._active_workers: dict[str, tuple[QThread, FetchWorker]] = {}
+        self._active_threads: dict[str, threading.Thread] = {}
+        self._shutting_down = False
         self._alerted_levels: dict[str, int] = {}
         self._pending_fast_sync = False
         self._pending_full_sync = False
         self._boost_until_ts = 0.0
         self._last_tray_sig = ""
+        self._fetch_result_ready.connect(
+            self._on_fetch_finished, Qt.ConnectionType.QueuedConnection
+        )
 
         # 预加载纯本地 ChatGPT 混合估算缓存，确保切换即可秒显
         init_gpt = self.registry.get("chatgpt").fetch(force=False)
@@ -417,6 +424,8 @@ class HudController(QObject):
         self.trigger_fetch(manual=False, platform_id=self.hud.current_view_platform())
 
     def trigger_fetch(self, manual: bool = False, platform_id: Optional[str] = None) -> None:
+        if self._shutting_down:
+            return
         pid = (platform_id or self.hud.current_view_platform()).strip().lower()
         if pid in self._fetching_platforms:
             return
@@ -428,22 +437,31 @@ class HudController(QObject):
         if pid == self.hud.current_view_platform():
             self.hud.set_refreshing(True, manual=manual)
 
-        thread = QThread(self)
-        worker = FetchWorker(provider, pid, manual)
-        worker.moveToThread(thread)
-        self._active_workers[pid] = (thread, worker)
-        thread.started.connect(worker.run)
-        worker.finished.connect(self._on_fetch_finished)
-        worker.finished.connect(thread.quit)
-        thread.finished.connect(lambda p=pid: self._cleanup_thread(p))
-        thread.start()
+        def _run_fetch() -> None:
+            try:
+                snap = provider.fetch(force=manual)
+            except Exception as exc:
+                logging.exception("FetchWorker[%s] unexpected error", pid)
+                snap = QuotaSnapshot(
+                    ok=False,
+                    fetched_at=datetime.now(timezone.utc),
+                    error=f"采集异常: {type(exc).__name__}",
+                    platform_id=pid,
+                    provider_name=getattr(provider, "display_name", pid),
+                )
+            finally:
+                if self._active_threads.get(pid) is worker_thread:
+                    self._active_threads.pop(pid, None)
+            if not self._shutting_down:
+                self._fetch_result_ready.emit(pid, snap, manual)
 
-    def _cleanup_thread(self, platform_id: str) -> None:
-        pair = self._active_workers.pop(platform_id, None)
-        if pair:
-            thread, worker = pair
-            worker.deleteLater()
-            thread.deleteLater()
+        worker_thread = threading.Thread(
+            target=_run_fetch,
+            name=f"QuotaFetch-{pid}",
+            daemon=True,
+        )
+        self._active_threads[pid] = worker_thread
+        worker_thread.start()
 
     def _update_tray_from_snapshot(self, pid: str, snap: QuotaSnapshot) -> None:
         if pid != self.hud.current_view_platform():
@@ -542,6 +560,7 @@ class HudController(QObject):
             )
 
     def quit_app(self) -> None:
+        self._shutting_down = True
         self._win_tracker.stop()
         self._retry_timer.stop()
         self.dock_timer.stop()
@@ -552,9 +571,9 @@ class HudController(QObject):
                 self.hud.detail._active_modal.reject()
             except Exception:
                 pass
-        for thread, _worker in list(self._active_workers.values()):
-            thread.quit()
-            thread.wait(1000)
+        for worker_thread in list(self._active_threads.values()):
+            if worker_thread.is_alive():
+                worker_thread.join(timeout=1.0)
         self.tray.hide()
         self.hud.detail.close()
         self.hud.close()
