@@ -1044,6 +1044,9 @@ if sys.platform == "win32":
 
 
 elif sys.platform == "darwin":
+    _MAC_SCR_PERM_TS: float = 0.0
+    _MAC_SCR_PERM_VAL: bool = True
+
     def has_accessibility_permission() -> bool:
         """只读检测 macOS 辅助功能权限状态（不触发系统弹窗）"""
         try:
