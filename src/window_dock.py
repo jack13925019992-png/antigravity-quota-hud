@@ -1266,13 +1266,28 @@ elif sys.platform == "darwin":
                 self._observers.clear()
             self._user_callback = None
 
+    def _is_macos_cocoa_gui_active() -> bool:
+        """确认当前处于真实 macOS Cocoa 桌面图形环境（避免 offscreen/minimal 测试触发无效 NSView 指针）"""
+        qpa = os.environ.get("QT_QPA_PLATFORM", "").strip().lower()
+        if qpa in ("offscreen", "minimal", "vnc"):
+            return False
+        try:
+            from PySide6.QtGui import QGuiApplication
+
+            app = QGuiApplication.instance()
+            if app is not None and QGuiApplication.platformName() != "cocoa":
+                return False
+        except Exception:
+            pass
+        return True
+
     def configure_overlay_window(
         win_id: int,
         elevated: bool = False,
         non_activating: bool = False,
     ) -> None:
         """macOS 下允许 HUD 悬浮窗及二级弹窗跨 Space/全屏跟随，且小胶囊永不失活隐身、永不抢焦点"""
-        if not win_id:
+        if not win_id or not _is_macos_cocoa_gui_active():
             return
         try:
             import objc
@@ -1325,7 +1340,7 @@ elif sys.platform == "darwin":
 
     def order_overlay_front_no_activate(win_id: int) -> None:
         """macOS 下在不抢占前台应用焦点的前提下，将纯小胶囊置于最前"""
-        if not win_id:
+        if not win_id or not _is_macos_cocoa_gui_active():
             return
         try:
             import objc
