@@ -1,10 +1,12 @@
 # Antigravity Quota HUD 项目交接文档
 
 - **当前版本**：`v1.2.0`
-- **交接日期**：2026-12-10
-- **适用平台**：Windows 10/11（x64） & macOS
+- **交接日期**：2026-12-14
+- **适用平台**：Windows 10/11（x64） & macOS（Apple Silicon / Intel）
 - **GitHub 仓库**：https://github.com/jack13925019992-png/antigravity-quota-hud
-- **Release 下载页**：https://github.com/jack13925019992-png/antigravity-quota-hud/releases
+- **Release 下载页**：https://github.com/jack13925019992-png/antigravity-quota-hud/releases/tag/v1.2.0
+  - Windows（48.2 MB）：`AntigravityQuotaHUD_v1.2.0_Windows_x64_Portable.exe`
+  - macOS（47.4 MB / 41.2 MB）：`AntigravityQuotaHUD_v1.2.0_macOS.dmg` / `AntigravityQuotaHUD_v1.2.0_macOS.zip`
 
 ---
 
@@ -27,9 +29,13 @@
 ## 3. 已确认结论（已完成并验证）
 
 ### 3.1 v1.2.0 纯小胶囊无感贴合形态与标题栏防遮挡
-- **纯小胶囊默认形态**：启动与切窗吸附时仅呈现顶栏小胶囊（`208×22` 起至全窗等比微放大），严禁自动弹出详情面板（仅在用户主动左键点击胶囊时才展开 Apple Popover 详表）。
-- **macOS 标题栏智能防遮挡（`src/window_dock.py` & `src/config.py`）**：新增 `mac_left_safe_px` / `mac_right_safe_px` 与居中避让逻辑，避开 macOS 窗口左上角红绿灯及右上角工具栏按钮；修复 offscreen 测试环境下非 Cocoa 句柄误解引用与 `_MAC_SCR_PERM_TS` 全局变量定义缺失问题。
-- **双端磁吸与自适应追踪**：Windows 基于原生 `SetWinEventHook`（含 `EVENT_OBJECT_NAMECHANGE` 秒级捕获 Brave 标签标题切换），macOS 基于 `AppKit + Quartz` Z-order 探测与全屏 Space 悬浮；支持三态跟随模式切换（`跟随全部 AI` / `仅随反重力` / `常驻显示`）。
+- **纯小胶囊默认形态与零自动展开**：启动、切回反重力、自动刷新与休眠唤醒时均仅呈现顶栏纯小胶囊（基准 `208×22`，极窄自动收紧至 `186×22`，全窗温和微放大至 `224×24`，超宽屏上限 `232×24`，底部双轨 `1.8px`），**严禁自动弹出详情面板**；仅在主动左键点击胶囊时才展开 Apple Popover 详表，点击外部、按 `Esc` 或切离窗口立即收起。macOS 默认隐藏顶部系统菜单栏图标（`show_menu_bar_icon=false`）。
+- **macOS 标题栏智能防遮挡与焦点保护（`src/window_dock.py`、`src/hud_window.py`、`src/config.py`）**：
+  - 新增 `mac_left_safe_px=390`、`mac_right_safe_px=155`、`dock_offset_y=0`，宽窗严格居中、分屏窄窗（如 `853px`）自动避让左侧对话标题与右上角工具按钮；
+  - Cocoa 层设置 `setHidesOnDeactivate_(False)`、`NSWindowStyleMaskNonactivatingPanel`、`CanJoinAllSpaces | FullScreenAuxiliary | Stationary` 与 `orderFrontRegardless()`，切回反重力毫秒级显形且不抢打字焦点；
+  - 接入 `NSWorkspace` 应用激活/失活/隐藏/启停、Space 切换与休眠唤醒（`DidWake` / `ScreensDidWake`）系统通知；`antigravity_only` 改为严格前台联动（切离即隐），并修复 offscreen 测试环境下非 Cocoa 句柄误解引用与 `_MAC_SCR_PERM_TS` 全局变量定义缺失问题。
+- **macOS 本机 `agy` CLI 与双保险通路**：本机已安装 Apple Silicon 原生 `agy` v1.5.27（`~/.local/bin/agy`），同步建立 `/opt/homebrew/bin/agy` 免密软链，且在 `src/autostart.py` 与 `~/Library/LaunchAgents/com.antigravity.quotahud.plist` 的 `EnvironmentVariables.PATH` 中永久补全 `~/.local/bin`；叠加 POSIX `flock`（`hud.lock`）+ `QLocalServer` 双重单实例锁彻底杜绝双开。
+- **双端磁吸与自适应追踪**：Windows 基于原生 `SetWinEventHook`（含 `EVENT_OBJECT_NAMECHANGE` 秒级捕获 Brave 标签标题切换），macOS 基于 `AppKit + Quartz` Z-order 探测与全屏 Space 悬浮；支持三态跟随模式切换（`antigravity_only` 默认仅随反重力 / `all_ai` 跟随全部 AI / `always` 常驻显示）。
 
 ### 3.2 多平台 Provider 插件层与防风控机制（`src/providers/`）
 - **`AntigravityProvider`**：封装零算力消耗的 `QuotaTracker`（调用官方 `agy -p /usage --output-format json`），保留 `Stale-While-Revalidate` 保鲜降级快照，瞬时失败不清空血条。
@@ -89,6 +95,49 @@
 
 ## 7. 下一步行动建议
 
-1. **下载双端发行包**：前往仓库 [Releases 页面](https://github.com/jack13925019992-png/antigravity-quota-hud/releases) 下载 `v1.2.0` 对应的 Windows 便携版 `.exe` 或 macOS `.dmg` / `.zip`。
+1. **下载双端发行包**：前往仓库 [v1.2.0 Release 页面](https://github.com/jack13925019992-png/antigravity-quota-hud/releases/tag/v1.2.0) 直接下载 Windows 便携版（`AntigravityQuotaHUD_v1.2.0_Windows_x64_Portable.exe`）或 macOS（`AntigravityQuotaHUD_v1.2.0_macOS.dmg` / `.zip`）。
 2. **Windows 真机抽测**：在 Windows 设备运行 `v1.2.0` 便携版，核验长时间轮询稳定性及无感顶栏贴合效果。
 3. **持续观察日志**：若遇代理切换或网络波动，可查看应用数据目录下的 `hud.log`，确认已触发保鲜降级且无浏览器误弹。
+
+---
+
+## 8. 新一轮对话快速接手卡片（AI / 开发者速查）
+
+### 8.1 本地路径与仓库地图
+- **本地仓库路径**：`/Users/jack/AI_Projects/antigravity-quota-hud`（虚拟环境 `.venv`，Python 3.12）
+- **macOS 应用包**：`/Applications/AntigravityQuotaHUD.app`
+- **macOS 配置文件**：`~/Library/Application Support/AntigravityQuotaHUD/config.json`（日志同目录下 `hud.log`）
+- **macOS 自启入口**：`~/Library/LaunchAgents/com.antigravity.quotahud.plist`
+- **官方 `agy` CLI**：`~/.local/bin/agy`（软链 `/opt/homebrew/bin/agy`）
+
+### 8.2 核心源码模块职责
+| 模块路径 | 核心职责 |
+| :--- | :--- |
+| `src/config.py` | 配置加载/校验/原子保存，含 `follow_mode`、`dock_offset_x/y`、`mac_left/right_safe_px`、`show_menu_bar_icon` |
+| `src/window_dock.py` | Windows WinEvent + macOS Quartz/AppKit 窗口探测、隐藏态识别、Cocoa `NonactivatingPanel` 与休眠唤醒监听 |
+| `src/hud_window.py` | `208×22` 矢量胶囊绘制、标题栏安全避让算法、双生光纤轨、Apple Popover 详表按需展开/收起 |
+| `src/main.py` | 双重单实例锁（`flock` + `QLocalServer`）、`threading.Thread` + `QueuedConnection` 采样调度、托盘兜底 |
+| `src/quota_service.py` | 调用 `agy -p /usage --output-format json`、`NO_BROWSER=1` 与 `no_browser_bin` 防误弹桩、保鲜降级 |
+| `src/autostart.py` | Windows 注册表 / macOS `LaunchAgent` 写入与清理（`PATH` 已含 `~/.local/bin`） |
+
+### 8.3 常用微调配置键（编辑 `config.json` 即生效）
+- `dock_offset_y`（默认 `0`，范围 `-40..40`）：垂直微调（正数向下、负数向上）
+- `dock_offset_x`（默认 `0`，范围 `-400..400`）：水平微调（正数向右、负数向左）
+- `mac_left_safe_px`（默认 `390`） / `mac_right_safe_px`（默认 `155`）：macOS 标题栏左右避让安全区宽度
+- `show_menu_bar_icon`（默认 `false`）：macOS 顶部系统菜单栏图标开关
+
+### 8.4 常用测试与本机重打包命令
+```bash
+# 1. 全量单元测试（macOS 离屏安全运行）
+cd /Users/jack/AI_Projects/antigravity-quota-hud
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -v
+
+# 2. 核心不变量校验
+QT_QPA_PLATFORM=offscreen .venv/bin/python tests/verify_invariants.py
+
+# 3. 本机打包 arm64 .app（修改源码后）
+QT_QPA_PLATFORM=offscreen .venv/bin/python scripts/generate_icons.py
+.venv/bin/pyinstaller --noconfirm --clean --windowed --name "AntigravityQuotaHUD" \
+  --add-data "assets:assets" --icon assets/app_icon.icns \
+  --osx-bundle-identifier "com.antigravity.quotahud" run_hud.py
+```

@@ -2,13 +2,15 @@
 
 专为 **Antigravity + Brave 浏览器（Claude / ChatGPT 网页版）+ Claude / ChatGPT 独立桌面端** 打造的跨平台（Windows + macOS）**全窗口居中磁吸通用 AI 算力微雕胶囊**。
 
-## 一键下载使用（GitHub Releases）
+## 一键下载使用（GitHub Releases · v1.2.0）
 
-前往仓库的 **[Releases 页面](https://github.com/jack13925019992-png/antigravity-quota-hud/releases)** 直接下载对应系统版本，无需配置 Python 环境：
+前往仓库的 **[Releases 页面](https://github.com/jack13925019992-png/antigravity-quota-hud/releases/tag/v1.2.0)** 或直接点击下方双端直链下载（无需配置 Python 环境）：
 
-- **💻 Windows**：下载 `AntigravityQuotaHUD_*_Windows_x64_Portable.exe`，双击直接运行。
-- **🍎 macOS**：下载 `AntigravityQuotaHUD_*_macOS.dmg`（或 `.zip`），拖入 **Applications（应用程序）** 后打开。
-- **📄 项目交接文档（v1.2.0）**：[Markdown 在线阅读 (`docs/HANDOVER.md`)](docs/HANDOVER.md) ｜ [Word 版直接下载 (`docs/Antigravity_Quota_HUD_项目交接文档.docx`)](docs/Antigravity_Quota_HUD_项目交接文档.docx)
+- **💻 Windows（便携单文件版，48.2 MB）**：[AntigravityQuotaHUD_v1.2.0_Windows_x64_Portable.exe](https://github.com/jack13925019992-png/antigravity-quota-hud/releases/download/v1.2.0/AntigravityQuotaHUD_v1.2.0_Windows_x64_Portable.exe)（双击直接运行）
+- **🍎 macOS（Apple Silicon / Intel，47.4 MB / 41.2 MB）**：
+  - 安装镜像：[AntigravityQuotaHUD_v1.2.0_macOS.dmg](https://github.com/jack13925019992-png/antigravity-quota-hud/releases/download/v1.2.0/AntigravityQuotaHUD_v1.2.0_macOS.dmg)（拖入 **Applications（应用程序）** 后打开）
+  - 便携压缩包：[AntigravityQuotaHUD_v1.2.0_macOS.zip](https://github.com/jack13925019992-png/antigravity-quota-hud/releases/download/v1.2.0/AntigravityQuotaHUD_v1.2.0_macOS.zip)
+- **📄 项目交接文档（v1.2.0）**：[Markdown (`docs/HANDOVER.md`)](docs/HANDOVER.md) ｜ [PDF (`docs/Antigravity_Quota_HUD_项目交接文档.pdf`)](docs/Antigravity_Quota_HUD_项目交接文档.pdf) ｜ [Word (`docs/Antigravity_Quota_HUD_项目交接文档.docx`)](docs/Antigravity_Quota_HUD_项目交接文档.docx)
 
 > **前置要求**：
 > - **Antigravity**：本机需已安装并登录官方 **Antigravity CLI（`agy`）**（`agy -p "/usage" --output-format json` 可正常返回算力数据）。
@@ -22,8 +24,12 @@
   - Windows 基于原生 `SetWinEventHook`（含 `EVENT_OBJECT_NAMECHANGE` 实时捕获 Brave 标签页切换），macOS 基于 `AppKit + Quartz` Z-order 探测与全屏 Space 悬浮，切走即隐、切回秒吸。
   - 支持详情面板一键三态切换跟随策略：**`跟随全部 AI`** / **`仅随反重力`** / **`常驻显示`**。
 - **解耦 Provider 插件层**：数据采集抽离至 `src/providers/`（`AntigravityProvider` / `ClaudeProvider` / `ChatGPTProvider` / `ProviderRegistry`），按平台独立缓存与节流，切窗即切显对应算力与模型列表。
-- **全窗自动等比微放大**：常规/半屏窗口保持精致的 `236×28` 微雕胶囊；拉宽窗口时平滑微增；最大化/全屏时自动带弹性过渡微放大至 `276×32`（超宽屏上限 `284×32`）。
-- **等宽双生光纤轨与 Apple 单色钛银美学**：采用 `2.5px + 2.5px` 对称等宽液态双生光纤轨（深色为黑曜石 × 液态霜白 × 哑光钛银，浅色为雾白 × 石墨碳黑 × 中性铅灰），仅在 `≤20%` / `≤10%` 唤醒香槟金 / 苹果红预警色。
+- **纯小胶囊无感贴合与智能防遮挡（v1.2.0）**：
+  - 常规/分屏保持极简轻薄的 **`208×22`** 纯小胶囊（极窄分屏自动收紧至 **`186×22`**，全窗温和微放大至 **`224×24`**，超宽屏上限 **`232×24`**），自然嵌入 `38px` 顶栏不溢出正文区；
+  - macOS 默认内置标题栏左右安全避让（`mac_left_safe_px=390`、`mac_right_safe_px=155`），宽窗严格居中、分屏窄窗自动右移至安全空白区，绝不压住左侧对话标题与右上角按钮；
+  - 默认隐藏顶部系统菜单栏图标（`show_menu_bar_icon=false`），启动、切窗、自动刷新与休眠唤醒均**零自动展开**，仅在主动点击小胶囊时按需展开 Apple Popover 详表；采用 Non-activating Panel 与 `setHidesOnDeactivate_(False)`，切回窗口毫秒显形且不抢打字焦点。
+- **高稳线程调度与防误弹保护**：后台采集改用守护线程 + `QueuedConnection` 跨线程信号安全投递主线程，彻底消除 `QThread` 跨线程析构闪退；调用 `agy` 时通过 `NO_BROWSER=1` 与局部 `no_browser_bin` 拦截桩阻止网络波动时误弹 Google OAuth 浏览器。
+- **等宽双生光纤轨与 Apple 单色钛银美学**：采用 `1.8px + 1.8px`（间距 `1.4px`）对称等宽液态双生光纤轨（深色为黑曜石 × 液态霜白 × 哑光钛银，浅色为雾白 × 石墨碳黑 × 中性铅灰），仅在 `≤20%` / `≤10%` 唤醒香槟金 / 苹果红预警色。
 - **高信噪比排版与灵动岛悬停轻显**：左侧展示当前平台主限额与倒计时，右侧常态显示周剩余，鼠标悬停时切换显示本次会话消耗变化（如 `本次 ▼2.4%`）。
 - **静默保鲜容错与防闪白滤波**：后台网络抖动自动保留上次有效血条并退避保护；主题采样具备多帧防闪白滤波，杜绝窗口掠过时胶囊闪白。
 - **Windows / macOS 双端适配**：支持系统/宿主深浅色自适应、按平台独立低额度桌面提醒与原生开机自启（Windows 注册表 / macOS LaunchAgent）。
